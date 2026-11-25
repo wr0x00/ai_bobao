@@ -46,7 +46,7 @@
         <span class="space"></span>
         <button class="g cfg-toggle" title="显示/隐藏参数面板" @click="cfgOpen = !cfgOpen">参数</button>
         <button class="g" :disabled="pending || !curId" @click="clearChat">清空</button>
-        <button class="g" title="收起面板" @click="open = false">收起</button>
+        <button class="g ag-collapse-narrow" title="收起面板" @click="open = false">收起</button>
       </div>
 
       <div ref="box" class="aglist">
@@ -90,7 +90,10 @@
 
     <!-- 最右：参数面板（提示词 / 上下文 / 采样 / 本次实际发送） -->
     <div class="agcfg">
-      <div class="agcfghd">对话参数</div>
+      <div class="agcfghd">
+        <span>对话参数</span>
+        <button class="g sm ag-collapse" title="收起面板" @click="open = false">收起</button>
+      </div>
 
       <section class="chat-sec">
         <div class="chat-sec-t">提示词配置</div>
@@ -630,7 +633,8 @@ button { border: 0; border-radius: 0; cursor: pointer; font-size: 12.5px; }
          background: #0d1016; overflow-y: auto; padding-bottom: 16px; }
 .agcfghd { position: sticky; top: 0; z-index: 1; padding: 12px 14px;
            background: #0d1016; border-bottom: 1px solid #262b36;
-           color: #8b93a1; font-size: 12.5px; }
+           color: #8b93a1; font-size: 12.5px;
+           display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .chat-sec { padding: 12px 14px; border-bottom: 1px solid #1a1e26; }
 .chat-sec-t { font-size: 12.5px; color: #7dd3fc; margin-bottom: 8px; }
 .cfg-row { display: flex; align-items: center; justify-content: space-between;
@@ -652,9 +656,13 @@ button { border: 0; border-radius: 0; cursor: pointer; font-size: 12.5px; }
 
 /* 窄屏：参数面板改成浮层，用「参数」按钮开合 */
 .cfg-toggle { display: none; }
+/* 「收起」按钮放在右侧参数面板标题栏；窄屏时参数面板是抽屉、收不到，
+   改由对话区头部那个同名按钮兜底（互斥显示，不同时出现） */
+.ag-collapse-narrow { display: none; }
 @media (max-width: 1100px) {
   .agwrap { width: 100vw; }
   .cfg-toggle { display: inline-block; }
+  .ag-collapse-narrow { display: inline-block; }
   .agcfg { position: absolute; top: 0; right: 0; bottom: 0; z-index: 2;
            box-shadow: -8px 0 24px rgba(0, 0, 0, .45); transform: translateX(100%);
            transition: transform .18s ease; }
