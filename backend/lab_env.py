@@ -507,12 +507,18 @@ def plan_env_stream(vid: str, llm=None):
     """plan_env 的流式版：方案一边生成一边 yield 出去。
 
     yield 的事件（dict）：
+      {"type": "think", "text": 增量片段}      模型思考过程（实时播报）
       {"type": "field", "field": 字段名, "text": 该字段已生成的完整值}
       {"type": "done", "plan": 规范化后的完整方案}
 
     模型按 _PLAN_SYS 约定的顺序逐字段写 JSON，这里用 llm.field_so_far
     从半截 JSON 里实时抠字段值，前端能看到方案逐字成形，不用干等整段。
     失败抛 EnvError（与 plan_env 一致）。
+
+    思考与正文是两条独立的流：上游 cyber-model-1 实际是 MiniMax-M3.1-Flash
+    这类推理模型，思考走 reasoning_content、正文走 content。以前只取正文，
+    思考那几十秒里前端一个字都收不到，看着就是"点了没反应"。现在思考实时
+    下发，用户第一秒就能看到模型在判断组件/版本。
     """
     v = store.get_vuln(vid)
     if not v:
@@ -522,7 +528,14 @@ def plan_env_stream(vid: str, llm=None):
     shown: dict[str, str] = {}
     chunks: list[str] = []
     try:
-        for piece in llm.chat_stream(_plan_messages(v), json_mode=True):
+        for kind, piece in llm.chat_stream_parts(_plan_messages(v), json_mode=True):
+            if kind == "think":
+                yield {"type": "think", "text": piece}
+                continue
+            if kind == "reset":
+                # 上一轮只吐了思考就断了、要重试：让前端把思考清空重来
+                yield {"type": "think", "text": "", "reset": True}
+                continue
             chunks.append(piece)
             raw = "".join(chunks)
             for f in _PLAN_STREAM_FIELDS:

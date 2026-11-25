@@ -714,6 +714,7 @@ def run_chat_stream(history: list, ui: str = "", opts: dict | None = None):
 
     事件（dict，逐个 yield）：
       {"type": "text", "field": "thought"|"final", "text": 增量片段}
+      {"type": "think", "text": 增量片段}                # 模型思考过程（实时）
       {"type": "step", "step": {...}}                          # 工具执行完一步
       {"type": "done", "reply", "steps", "sent"}               # 收尾，sent 同 run_chat
     LLM 级失败抛 ValueError（跟 run_chat 一致），路由层负责转成人话。
@@ -721,6 +722,10 @@ def run_chat_stream(history: list, ui: str = "", opts: dict | None = None):
     为什么不在前端直接渲染裸 JSON：agent 协议要求模型回 JSON，直接流式吐给
     前端会看到一堆半截的引号和大括号。这里在后端边收边扫，把 thought / final
     字段的值实时抠出来增量下发，前端看到的就是干净的思考/答复文本。
+
+    思考过程另走一条通道（think 事件）：上游是推理模型，思考增量在
+    delta.reasoning_content 里，跟 JSON 正文不在同一路。以前这路被丢掉，
+    模型思考的几十秒里前端一点反馈都收不到，看着像卡死。
     """
     conv, meta = _prepare_chat(history, ui, opts)
     mode, rounds, chars = meta["mode"], meta["rounds"], meta["chars"]
@@ -736,8 +741,15 @@ def run_chat_stream(history: list, ui: str = "", opts: dict | None = None):
         chunks: list[str] = []
         shown = {"thought": "", "final": ""}
         try:
-            for piece in llm.chat_stream(conv, temperature, max_tokens,
-                                         payload_out=payload):
+            for kind, piece in llm.chat_stream_parts(conv, temperature, max_tokens,
+                                                     payload_out=payload):
+                if kind == "think":
+                    yield {"type": "think", "text": piece}
+                    continue
+                if kind == "reset":
+                    # 上一轮只吐了思考就断了、要重试：让前端把思考清空重来
+                    yield {"type": "think", "text": "", "reset": True}
+                    continue
                 chunks.append(piece)
                 raw_now = "".join(chunks)
                 # 增量提取 thought / final：值变长了就把新长出来的部分吐出去

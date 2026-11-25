@@ -14,6 +14,7 @@ import logging
 import time
 import urllib.error
 from collections.abc import Iterator
+from http.client import HTTPException
 
 import config
 import security
@@ -33,6 +34,35 @@ _RETRY_CODES = frozenset({429, 500, 502, 503, 504})
 
 # 最多试几次（含首次）。抖动重试用这个数，流式和非流式保持一致。
 _RETRIES = 3
+
+# 思考增量最多往外发多少字。推理模型的思考可能又臭又长，全量推给前端
+# 会把界面刷爆、也会拖慢渲染；超了就只发前面的部分，后面的不再发。
+#
+# 这个数得够大：实测 cyber-model-1 单次方案规划，思考能写 7000 字还在继续，
+# 卡在 8000 上限会把后面整整两分钟的推理悄悄丢掉，前端看着就像死了。
+# 现在给到 60000，同时截断时发一条提示，让前端知道"还在想，只是太长了"。
+MAX_THINK = 60000
+
+
+def _delta_parts(obj: dict) -> tuple[str, str]:
+    """从一帧 SSE 里拆出（思考增量, 正文增量）。
+
+    推理模型（DeepSeek-R1 / MiniMax-M3.1-Flash / Qwen3 这类）把思考过程
+    单独放在 delta.reasoning_content（部分网关叫 delta.reasoning），
+    正文才在 delta.content。两路都得取：只取 content 的话，模型思考的
+    那几十秒里后端一个字节都吐不出来，前端只能干等着，看着就像卡死。
+    """
+    think = ""
+    content = ""
+    for ch in obj.get("choices") or []:
+        delta = ch.get("delta") or {}
+        piece = delta.get("reasoning_content") or delta.get("reasoning")
+        if piece:
+            think += str(piece)
+        piece = delta.get("content")
+        if piece:
+            content += str(piece)
+    return think, content
 
 
 class LLM:
@@ -147,11 +177,30 @@ class LLM:
                     payload_out: dict | None = None) -> Iterator[str]:
         """流式对话：模型吐一段就 yield 一段，不用等它把整段写完。
 
-        走 OpenAI 兼容的 SSE（text/event-stream）：响应里每行 "data: {...}"，
-        其中 choices[0].delta.content 就是这一小段增量文字，"data: [DONE]" 收尾。
+        只取正文（delta.content）。要看思考过程用 chat_stream_parts。
+        """
+        for kind, text in self.chat_stream_parts(messages, temperature, max_tokens,
+                                                  json_mode, timeout, payload_out):
+            if kind == "text":
+                yield text
 
-        json_mode=True 时照样要 response_format=json_object（agent 协议靠它
-        稳定输出 JSON）；关掉就是纯文本流。
+    def chat_stream_parts(self, messages: list[dict],
+                          temperature: float | None = None,
+                          max_tokens: int | None = None,
+                          json_mode: bool = True,
+                          timeout: float | None = None,
+                          payload_out: dict | None = None) -> Iterator[tuple[str, str]]:
+        """流式对话，双通道：思考增量与正文增量分开下发。
+
+        yield 的元组 (kind, text)：
+          ("think", "…")  推理模型的思考增量（delta.reasoning_content）
+          ("text",  "…")  正文增量（delta.content）
+          ("reset", "")   上一轮失败要重试，此前发出去的思考文本作废
+
+        为什么分两路：上游 cyber-model-1 实际路由到 MiniMax-M3.1-Flash 这类
+        推理模型，思考过程走 reasoning_content，正文才走 content。以前只取
+        content，模型思考的那几十秒里后端一个字节都不吐，前端只能显示
+        「AI 正在处理…」，看着就是卡死。现在思考实时下发。
 
         payload_out 传个 dict 进来，请求发完后会填上「实际发出去的请求体」，
         用法跟 chat_messages_full 的返回值一样，前端照着展示。
@@ -159,8 +208,8 @@ class LLM:
         服务端不支持 stream 参数时会回 4xx，这种情况退回非流式一次拿整段，
         再当成"一口气吐完的流"yield 出去——上层代码不用关心走的哪条路。
 
-        出错处理跟非流式不一样：已经吐过字的流不重试（重试会把内容重复一遍），
-        只有一个字都还没吐出来时才重试。
+        出错处理跟非流式不一样：已经吐过正文的流不重试（重试会把内容重复一遍），
+        只吐过思考的流可以重试，但要先发 reset 让调用方丢掉上一轮的思考文本。
         """
         endpoint = f"{self.base}/v1/chat/completions"
         security.check_url(endpoint)
@@ -193,13 +242,16 @@ class LLM:
         for attempt in range(_RETRIES):
             if attempt:
                 time.sleep(2 * attempt)
-            got = False
+            got_text = False          # 正文吐过没有（吐过就不能重试，会重复）
+            got_think = False         # 思考吐过没有（只吐过思考还能重试）
+            think_sent = 0            # 已外发的思考字数，用来截断超长思考
+            think_cut = False         # 截断提示发过没有
             try:
                 with security.open_stream(endpoint, timeout=wait, method="POST",
                                           data=body, headers=headers) as r:
                     ctype = (r.headers.get("Content-Type") or "").lower()
                     if "text/event-stream" in ctype:
-                        # 正经 SSE：逐行拆 data: 帧，delta.content 是增量文字
+                        # 正经 SSE：逐行拆 data: 帧，delta 里思考与正文分两路
                         for raw_line in r:
                             line = raw_line.decode("utf-8", "replace").strip()
                             if not line or not line.startswith("data:"):
@@ -217,11 +269,23 @@ class LLM:
                                 # HTTP 状态还是 200——不识别的话就是"静默吐空"
                                 raise RuntimeError(
                                     f"模型返回错误：{err.get('message') or err}")
-                            for ch in obj.get("choices") or []:
-                                piece = (ch.get("delta") or {}).get("content")
-                                if piece:
-                                    got = True
-                                    yield str(piece)
+                            think, piece = _delta_parts(obj)
+                            if think:
+                                got_think = True
+                                room = MAX_THINK - think_sent
+                                if room > 0:
+                                    send = think[:room]
+                                    think_sent += len(send)
+                                    yield ("think", send)
+                                elif not think_cut:
+                                    # 截断只发一次提示。静默丢掉后续思考的话，
+                                    # 前端会长时间看不到新内容，看着像卡死。
+                                    think_cut = True
+                                    yield ("think", "\n…（思考内容过长，后续已省略，"
+                                                   "模型仍在推理）…\n")
+                            if piece:
+                                got_text = True
+                                yield ("text", piece)
                     else:
                         # 有的中转对 stream:true 不做处理，直接回一份完整 JSON。
                         # 内容在 choices[0].message.content，当"一口气吐完的流"下发。
@@ -237,8 +301,8 @@ class LLM:
                         text = str(obj.get("choices", [{}])[0]
                                    .get("message", {}).get("content") or "")
                         if text:
-                            got = True
-                            yield text
+                            got_text = True
+                            yield ("text", text)
                 return
             except security.SecurityError as e:
                 msg = str(e)
@@ -249,14 +313,19 @@ class LLM:
                     text, _ = self.chat_messages_full(messages, temperature,
                                                       max_tokens, json_mode)
                     if text:
-                        yield text
+                        yield ("text", text)
                     return
                 last_err = e
-            except (OSError, urllib.error.URLError) as e:
+            except (OSError, urllib.error.URLError, HTTPException) as e:
+                # HTTPException 覆盖 IncompleteRead：流传到一半对方断连，
+                # http.client 抛的是这个，不归 OSError 管，漏了它就没法重试。
                 last_err = e
-            if got:
-                # 已经吐过内容了，再重试会把同一段话发两遍
+            if got_text:
+                # 正文已经吐过一半了，再重试会把同一段话发两遍
                 raise RuntimeError(f"流式输出中断：{last_err}")
+            if got_think:
+                # 只吐过思考：重试前先让调用方丢掉上一轮的思考文本
+                yield ("reset", "")
             logger.warning("LLM 流式第 %s 次失败：%s", attempt + 1, last_err)
         raise RuntimeError(f"LLM 流式请求失败：{last_err}")
 

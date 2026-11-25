@@ -61,6 +61,14 @@
         <template v-for="(m, i) in msgs" :key="i">
           <div v-if="m.role === 'user'" class="row me">{{ m.content }}</div>
           <div v-else-if="m.role === 'assistant'" class="row ai">
+            <div v-if="m.think || m.thinking" class="think" :data-live="m._live ? '1' : null">
+              <div class="thinkhd">
+                <span class="thinklbl">模型思考</span>
+                <span v-if="m.thinking" class="thinkspin"></span>
+                <span v-if="m.thinking" class="thinksec">{{ m.thinkSec }}s</span>
+              </div>
+              <div class="thinktxt">{{ m.think || (m.thinking ? '正在推理…' : '') }}</div>
+            </div>
             <div class="bubble">{{ m.content }}</div>
             <details v-if="m.steps && m.steps.length" class="steps" :open="false">
               <summary>执行了 {{ m.steps.length }} 步操作</summary>
@@ -162,6 +170,7 @@ import {
     agentChatStream, clearSession, createSession, deleteSession, downloadAgentExport,
     getSession, listSessions, renameSession,
 } from './api'
+import { makeThinkAppender, startThinkTimer } from './thinktimer'
 
 const SID_KEY = 'ai_bobao_agent_session'   // 当前会话 id
 const OLD_KEY = 'ai_bobao_agent_chat'      // 老版本存 localStorage 的对话，迁移用
@@ -458,16 +467,31 @@ async function ask(text) {
     pending.value = true
     try {
         // 先占一条消息，事件到了往里追加；从数组取回的是响应式代理，改字段即生效
-        msgs.value.push({ role: 'assistant', content: '' })
+        msgs.value.push({ role: 'assistant', content: '', _live: true })
         const live = msgs.value[msgs.value.length - 1]
         let lastField = ''
         let streamErr = ''
         const liveSteps = []
         const ctrl = new AbortController()
         chatCtrl = ctrl
+        // 一上来就转起来：模型可能十几秒才吐第一帧，中间这段时间得让人看见它在动
+        const timer = startThinkTimer(live)
+        // 思考增量可能有几千帧，攒着合并渲染，别让浏览器自己卡住
+        const thinkApp = makeThinkAppender(live, () => {
+            nextTick(() => {
+                const tt = box.value?.querySelector('.think[data-live] .thinktxt')
+                if (tt) tt.scrollTop = tt.scrollHeight
+            })
+        })
         await agentChatStream([{ role: 'user', content: body }], uiContext(), curId.value,
             chatOpts(), (ev) => {
-            if (ev.type === 'text') {
+            if (ev.type === 'think') {
+                // 模型思考过程：实时上屏，跟答复正文分开显示
+                if (ev.reset) thinkApp.reset()
+                else thinkApp.append(ev.text)
+            } else if (ev.type === 'text') {
+                // 正文开始成形了，"正在推理"的提示就该让位给答复内容
+                timer.stop()
                 if (ev.reset) {
                     const marker = ev.field === 'thought' ? '〔思考〕' : '〔答复〕'
                     const mi = live.content.lastIndexOf(marker)
@@ -489,8 +513,12 @@ async function ask(text) {
                 live.steps = stepsView(ev.steps)
                 if (ev.session_id) curId.value = ev.session_id
                 if (ev.sent) sent.value = ev.sent
+                thinkApp.flush()
+                timer.stop()
             } else if (ev.type === 'error') {
                 streamErr = ev.message
+                thinkApp.flush()
+                timer.stop()
             }
         }, { signal: ctrl.signal })
         if (streamErr) msgs.value.push({ role: 'fail', error: streamErr })
@@ -501,6 +529,7 @@ async function ask(text) {
             msgs.value.push({ role: 'fail', error: e.message })
         }
     } finally {
+        timer.stop()
         chatCtrl = null
         pending.value = false
     }
@@ -596,6 +625,24 @@ button { border: 0; border-radius: 0; cursor: pointer; font-size: 12.5px; }
 .row.ai .bubble { background: #171a21; border: 1px solid #262b36; color: #e6e6e6;
                   border-radius: 10px 10px 10px 2px; padding: 8px 12px;
                   white-space: pre-wrap; word-break: break-word; }
+/* 模型思考：跟答复正文分开，灰色虚线框，跟正文一眼能区分 */
+.row.ai .think { background: #101319; border: 1px dashed #2b3240; color: #8b93a1;
+                 border-radius: 8px; padding: 6px 10px; font-size: 12px;
+                 line-height: 1.6; max-width: 100%; }
+/* 标题行：标签 + 脉冲点 + 已等待秒数，固定一行，不跟着长文本跑 */
+.row.ai .thinkhd { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.row.ai .thinklbl { color: #5d6577; font-size: 11px; }
+.row.ai .thinktxt { color: #9aa3b2; white-space: pre-wrap; word-break: break-word;
+                    max-height: 240px; overflow-y: auto; }
+/* 思考进行中：脉冲小点 + 已等待秒数。模型长时间不发帧时，靠它告诉用户还在跑 */
+.row.ai .thinkspin { display: inline-block; width: 6px; height: 6px;
+                    border-radius: 50%; background: #38bdf8;
+                    animation: thinkpulse 1.1s ease-in-out infinite; }
+.row.ai .thinksec { color: #5d6577; font-size: 11px; margin-left: auto; }
+@keyframes thinkpulse {
+  0%, 100% { opacity: 0.25; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.25); }
+}
 .row.fail { align-self: stretch; max-width: 100%; color: #f87171; background: #2a1215;
             border: 1px solid #7f1d1d; border-radius: 8px; padding: 8px 12px; font-size: 12.5px; }
 .row.sysnote { align-self: stretch; max-width: 100%; color: #8b93a1; font-size: 12.5px; }

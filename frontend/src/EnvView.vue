@@ -59,6 +59,14 @@
         <template v-for="(m, i) in aiMsgs" :key="i">
           <div v-if="m.role === 'user'" class="airow me">{{ m.content }}</div>
           <div v-else-if="m.role === 'assistant' || m.role === 'ai'" class="airow ai">
+            <div v-if="m.think || m.thinking" class="aithink" :data-live="m._live ? '1' : null">
+              <div class="thinkhd">
+                <span class="thinklbl">模型思考</span>
+                <span v-if="m.thinking" class="thinkspin"></span>
+                <span v-if="m.thinking" class="thinksec">{{ m.thinkSec }}s</span>
+              </div>
+              <div class="thinktxt">{{ m.think || (m.thinking ? '正在推理…' : '') }}</div>
+            </div>
             <div class="aibubble">{{ m.content }}</div>
             <details v-if="m.steps && m.steps.length" class="aisteps" :open="false">
               <summary>执行了 {{ m.steps.length }} 步操作</summary>
@@ -181,6 +189,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { agentChatStream, buildEnv, cancelEnv, clearSession, createSession, delEnv,
          downloadAgentExport, genPoc, getEnv, listEnvs, resolveEnvStream, startEnv,
          stopEnv, verifyEnv } from './api'
+import { makeThinkAppender, startThinkTimer } from './thinktimer'
 
 const route = useRoute()
 const router = useRouter()
@@ -332,16 +341,33 @@ async function doResolve() {
   resolveCtrl = ctrl
   // 流式下模型持续有输出，连接一直是活的，不做定时强杀；
   // 想中途停就点「拒绝，暂停」（AbortController 照样能掐）。
-  aiMsgs.value.push({ role: 'assistant', content: '' })
+  aiMsgs.value.push({ role: 'assistant', content: '', _live: true })
   const live = aiMsgs.value[aiMsgs.value.length - 1]
   const FIELD_NAMES = { component: '组件', version: '版本', device: '受影响设备',
                         source: '来源方式', image: '镜像', repo: '源码仓库',
                         ref: '仓库分支', release: '发布包直链',
                         size_estimate: '磁盘预估', reason: '判断理由' }
   let streamErr = ''
+  // 一上来就转起来：模型可能十几秒才吐第一帧，中间这段时间得让人看见它在动
+  const timer = startThinkTimer(live)
+  // 思考增量可能有几千帧，攒着合并渲染，别让浏览器自己卡住
+  const thinkApp = makeThinkAppender(live, () => {
+    nextTick(() => {
+      aiBox.value?.scrollTo({ top: aiBox.value.scrollHeight })
+      // 思考文本自己也有滚动区，得跟着往下滚，否则新内容都堆在看不见的地方
+      const tt = aiBox.value?.querySelector('.aithink[data-live] .thinktxt')
+      if (tt) tt.scrollTop = tt.scrollHeight
+    })
+  })
   try {
     await resolveEnvStream(vid.value.trim(), (ev) => {
-      if (ev.type === 'field') {
+      if (ev.type === 'think') {
+        // 模型思考过程：实时上屏，别让用户对着空白等几十秒
+        if (ev.reset) thinkApp.reset()
+        else thinkApp.append(ev.text)
+      } else if (ev.type === 'field') {
+        // 正文开始成形了，"正在推理"的提示就该让位给方案内容
+        timer.stop()
         // 同一字段反复更新时整行替换，别越滚越长
         const name = FIELD_NAMES[ev.field] || ev.field
         const line = `〔${name}〕${ev.text}`
@@ -353,8 +379,12 @@ async function doResolve() {
       } else if (ev.type === 'done') {
         plan.value = ev.plan
         planNarrate(ev.plan)
+        thinkApp.flush()
+        timer.stop()
       } else if (ev.type === 'error') {
         streamErr = ev.message
+        thinkApp.flush()
+        timer.stop()
       }
     }, { signal: ctrl.signal })
     if (streamErr) throw new Error(streamErr)
@@ -367,6 +397,7 @@ async function doResolve() {
       aiSay('sys', `规划失败：${e.message}`)
     }
   } finally {
+    timer.stop()
     if (resolveCtrl === ctrl) resolveCtrl = null
     busy.value = false
   }
@@ -585,15 +616,32 @@ async function aiAsk(text = '') {
     const ui = `本地复现环境页（/envs）${vid.value ? `，当前漏洞：${vid.value}` : ''}`
     // 先占一条消息，事件到了往里追加；拿数组最后一项拿到的是响应式代理，
     // 直接改它的字段界面就会跟着动
-    aiMsgs.value.push({ role: 'assistant', content: '' })
+    aiMsgs.value.push({ role: 'assistant', content: '', _live: true })
     const live = aiMsgs.value[aiMsgs.value.length - 1]
     let lastField = ''
     let streamErr = ''
     const liveSteps = []
     const ctrl = new AbortController()
     aiCtrl = ctrl
+    // 一上来就转起来：模型可能十几秒才吐第一帧，中间这段时间得让人看见它在动
+    const timer = startThinkTimer(live)
+    // 思考增量可能有几千帧，攒着合并渲染，别让浏览器自己卡住
+    const thinkApp = makeThinkAppender(live, () => {
+      nextTick(() => {
+        aiBox.value?.scrollTo({ top: aiBox.value.scrollHeight })
+        // 思考文本自己也有滚动区，得跟着往下滚，否则新内容都堆在看不见的地方
+        const tt = aiBox.value?.querySelector('.aithink[data-live] .thinktxt')
+        if (tt) tt.scrollTop = tt.scrollHeight
+      })
+    })
     await agentChatStream([{ role: 'user', content: t }], ui, aiSid.value, {}, (ev) => {
-      if (ev.type === 'text') {
+      if (ev.type === 'think') {
+        // 模型思考过程：实时上屏，跟答复正文分开显示
+        if (ev.reset) thinkApp.reset()
+        else thinkApp.append(ev.text)
+      } else if (ev.type === 'text') {
+        // 正文开始成形了，"正在推理"的提示就该让位给答复内容
+        timer.stop()
         if (ev.reset) {
           // 值回缩（理论上的兜底路径）：截回该字段标记处再重写
           const marker = ev.field === 'thought' ? '〔思考〕' : '〔答复〕'
@@ -620,9 +668,13 @@ async function aiAsk(text = '') {
         live.steps = stepsView(ev.steps)
         if (ev.session_id) aiSid.value = ev.session_id
         aiSent.value = ev.sent || null
+        thinkApp.flush()
+        timer.stop()
         nextTick(() => aiBox.value?.scrollTo({ top: aiBox.value.scrollHeight }))
       } else if (ev.type === 'error') {
         streamErr = ev.message
+        thinkApp.flush()
+        timer.stop()
       }
     }, { signal: ctrl.signal })
     if (streamErr) aiSay('fail', `出错了：${streamErr}`)
@@ -632,6 +684,7 @@ async function aiAsk(text = '') {
       aiSay('fail', `出错了：${e.message}`)
     }
   } finally {
+    timer.stop()
     aiCtrl = null
     aiPending.value = false
   }
@@ -877,6 +930,24 @@ input { background: #171a21; color: #e6e6e6; border: 1px solid #262b36; border-r
 .aibubble { background: #171a21; border: 1px solid #262b36; color: #e6e6e6;
   border-radius: 10px 10px 10px 2px; padding: 8px 12px; white-space: pre-wrap;
   word-break: break-word; }
+/* 模型思考：跟答复正文分开，灰色虚线框，跟正文一眼能区分 */
+.aithink { background: #101319; border: 1px dashed #2b3240; color: #8b93a1;
+  border-radius: 8px; padding: 6px 10px; font-size: 12px; line-height: 1.6;
+  max-width: 100%; }
+/* 标题行：标签 + 脉冲点 + 已等待秒数，固定一行，不跟着长文本跑 */
+.thinkhd { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.thinklbl { color: #5d6577; font-size: 11px; }
+.thinktxt { color: #9aa3b2; white-space: pre-wrap; word-break: break-word;
+  max-height: 240px; overflow-y: auto; }
+/* 思考进行中：脉冲小点 + 已等待秒数。模型长时间不发帧时，靠它告诉用户还在跑 */
+.thinkspin { display: inline-block; width: 6px; height: 6px;
+  border-radius: 50%; background: #38bdf8;
+  animation: thinkpulse 1.1s ease-in-out infinite; }
+.thinksec { color: #5d6577; font-size: 11px; margin-left: auto; }
+@keyframes thinkpulse {
+  0%, 100% { opacity: 0.25; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.25); }
+}
 .airow.sys { align-self: stretch; max-width: 100%; color: #8b93a1; font-size: 12.5px; }
 .airow.sys::before { content: '▸ '; color: #4b5563; }
 .airow.fail { align-self: stretch; max-width: 100%; color: #f87171; background: #2a1215;
