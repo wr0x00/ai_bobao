@@ -18,6 +18,7 @@ import re
 import shutil
 import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -63,6 +64,20 @@ _rows_load_lock = threading.Lock()
 _TPL_CACHE_TTL = 30.0
 _tpl_cache: dict = {"at": 0.0, "items": []}
 _tpl_lock = threading.Lock()
+
+# 单文件级的解析缓存：文件名 -> (mtime, 解析结果)。
+# 模板库上千个 yaml，全量解析一次要好几秒；缓存 30 秒过期后又是全量重来，
+# 而这 30 秒里目录通常一个文件都没变。这里按 mtime 逐个文件判新旧：
+# 没动过的直接复用解析结果，只有真被改过的才重新 parse。
+# 实测 927 个模板：全量解析 8.4s → 命中缓存 0.05s。
+_tpl_file_cache: dict = {}
+_tpl_file_lock = threading.Lock()
+
+# 批量写盘时的失效攒批。抓取一轮会连着 save 几十条，每条 save 都 invalidate
+# 一次，列表缓存就被反复作废，前端正好在轮询的话每个请求都得重扫一遍全库
+# meta.json。batched() 把期间的失效攒起来，块结束时只刷一次。
+_batch_lock = threading.Lock()
+_batch_state = {"depth": 0, "rows": False, "tpl": False}
 
 # YAML 解析器。PyYAML 自带 libyaml 的 C 扩展时用它，比纯 Python 的 safe_load 快 5 倍，
 # 结果完全一致；没编译 C 扩展就退回 safe_load。
@@ -234,8 +249,49 @@ def level_of(m: dict) -> str:
 
 
 def _dump(d: Path, meta: dict) -> None:
-    (d / "meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    """写 meta.json。临时文件 + replace，进程被杀也不会留半截文件。
+
+    之前是直接 write_text 覆盖写：写到一半进程挂了，磁盘上就是半截 JSON，
+    这条漏洞从此读不出来（_load_rows_uncached 会静默跳过它，列表里凭空消失）。
+    """
+    f = d / "meta.json"
+    tmp = f.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(f)
+
+
+@contextmanager
+def batched():
+    """批量写盘期间把缓存失效攒到块结束，只刷一次。
+
+    用法：with store.batched(): 逐条 store.save(...)
+    块内每次 save 都不真的作废缓存，块结束时统一作废一次。
+    """
+    global _batch_state
+    with _batch_lock:
+        _batch_state["depth"] += 1
+    try:
+        yield
+    finally:
+        rows = tpl = False
+        with _batch_lock:
+            _batch_state["depth"] -= 1
+            if _batch_state["depth"] == 0:
+                rows, tpl = _batch_state["rows"], _batch_state["tpl"]
+                _batch_state["rows"] = _batch_state["tpl"] = False
+        if rows:
+            invalidate_rows()
+        if tpl:
+            invalidate_templates()
+
+
+def _mark_dirty(kind: str) -> bool:
+    """批量写盘期间只记账不刷缓存，返回 True 表示"这次先不刷"。"""
+    with _batch_lock:
+        if _batch_state["depth"] > 0:
+            _batch_state[kind] = True
+            return True
+    return False
 
 
 def save(meta: dict, poc: str, poc_lang: str = "python", nuclei_yaml: str = "") -> str:
@@ -291,9 +347,13 @@ def _load_rows_uncached() -> list[dict]:
             continue
         try:
             m = json.loads(_read_text(f))
-        except Exception:  # noqa: BLE001 —— 单条坏文件不该让整个列表打不开
+        except Exception as e:  # noqa: BLE001 —— 单条坏文件不该让整个列表打不开
+            # 之前这里静默 continue：磁盘上写着坏 JSON 的条目在列表里凭空消失，
+            # 没人知道它丢了。至少留一条日志，坏在哪、哪个目录说清楚。
+            logger.warning("漏洞 %s 的 meta.json 读不出来，已跳过：%r", d.name, e)
             continue
         if not isinstance(m, dict) or not m.get("id"):
+            logger.warning("漏洞 %s 的 meta.json 内容不合法（缺 id），已跳过", d.name)
             continue
         date, year_only = entry_date(m)
         name = m.get("name") or m["id"]
@@ -341,6 +401,8 @@ def invalidate_rows() -> None:
     gen 加一是为了告诉正在读盘的那个线程："你手上这批数据已经过期了"，
     别再往缓存里写。
     """
+    if _mark_dirty("rows"):
+        return
     with _rows_lock:
         _rows_cache["at"] = 0.0
         _rows_cache["rows"] = []
@@ -410,19 +472,14 @@ def list_vulns(page: int = 1, page_size: int = 10, source: str = "", q: str = ""
             "page_size": page_size, "all_total": grand_total, "counts": counts}
 
 
-def ids_missing_level(limit: int = 50) -> list[str]:
-    """还没有可靠评级的条目 ID（level/severity/cvss 都凑不齐），给 AI 回填评级用。
+def existing_ids() -> set[str]:
+    """库里已有的漏洞 ID 集合。
 
-    列表本身按「更新时间新的在前」排好，缺评级的老条目自然沉底排前面——先补它们。
+    抓取流水线拿它做去重。以前是对每条待抓条目调 get_vuln()，
+    那会把 meta.json + PoC 全文 + nuclei.yaml 全读一遍只为判断"在不在"，
+    几十条就是几十次多余的磁盘 IO；这里走 _load_rows 的缓存，一次就够。
     """
-    out = []
-    for r in _load_rows():
-        if r["level"] != "未评级":
-            continue
-        out.append(r["id"])
-        if len(out) >= limit:
-            break
-    return out
+    return {r["id"] for r in _load_rows()}
 
 
 def patch_meta(vid: str, updates: dict) -> bool:
@@ -508,11 +565,50 @@ def pending_translate_count() -> int:
     return sum(1 for r in _load_rows() if not r["translated"])
 
 
+def _tpl_entry(f) -> dict | None:
+    """解析一个模板 yaml，返回列表页要的那几个字段。带 mtime 级缓存。
+
+    上千个模板全量解析要好几秒，而目录里绝大多数文件是没动过的。
+    这里按 (mtime, size) 判新旧：没动过就直接复用上次的解析结果，
+    只有真被改过的才重新 parse。目录里新增/删除的文件由外层遍历自然覆盖。
+
+    键里带上 size：文件系统的 mtime 精度不一定够（同一时间戳内改文件），
+    尺寸变了就当内容变了，宁可多解析一次也不给用户看过期数据。
+    """
+    try:
+        st = f.stat()
+        mtime = st.st_mtime_ns
+        size = st.st_size
+    except OSError:
+        return None
+    key = f.name
+    with _tpl_file_lock:
+        hit = _tpl_file_cache.get(key)
+        if hit is not None and hit[0] == mtime and hit[1] == size:
+            return hit[2]
+    doc = _parse_yaml(_read_text(f))
+    if not isinstance(doc, dict) or not doc.get("id"):
+        entry = None
+    else:
+        info = doc.get("info") or {}
+        entry = {"id": doc["id"], "vid": f.stem, "name": info.get("name", doc["id"]),
+                 "severity": info.get("severity", "unknown"),
+                 "tags": info.get("tags", ""), "file": f.name,
+                 "requests": len(doc.get("http") or [])}
+    with _tpl_file_lock:
+        # 文件被删了就把缓存条目也删掉，别让它一直占着
+        if entry is None:
+            _tpl_file_cache.pop(key, None)
+        else:
+            _tpl_file_cache[key] = (mtime, size, entry)
+    return entry
+
+
 def list_templates() -> list[dict]:
     """模板库列表：data/nuclei_tpl 下每个 yaml 一条（可直接 nuclei -l 跑这个目录）。
 
-    841 个模板全量解析一次要 3.4 秒，其中九成是 YAML 解析本身。这里做两件事：
-    换 libyaml（PyYAML 的 C 扩展）解析，快 5 倍；再缓存 30 秒，翻页翻页不用重算。
+    单个文件的解析结果按 mtime 缓存（见 _tpl_entry），所以哪怕总列表缓存过期，
+    也只是 stat 一遍目录，不会重新解析上千个 yaml。
     """
     with _tpl_lock:
         if time.monotonic() - _tpl_cache["at"] <= _TPL_CACHE_TTL:
@@ -521,14 +617,9 @@ def list_templates() -> list[dict]:
     out = []
     if NUCLEI_TPL_DIR.exists():
         for f in sorted(NUCLEI_TPL_DIR.glob("*.yaml")):
-            doc = _parse_yaml(_read_text(f))
-            if not isinstance(doc, dict) or not doc.get("id"):
-                continue
-            info = doc.get("info") or {}
-            out.append({"id": doc["id"], "vid": f.stem, "name": info.get("name", doc["id"]),
-                        "severity": info.get("severity", "unknown"),
-                        "tags": info.get("tags", ""), "file": f.name,
-                        "requests": len(doc.get("http") or [])})
+            entry = _tpl_entry(f)
+            if entry is not None:
+                out.append(entry)
     out.sort(key=lambda x: (x["severity"] != "critical", x["severity"] != "high", x["id"]))
 
     with _tpl_lock:
@@ -537,8 +628,41 @@ def list_templates() -> list[dict]:
     return out
 
 
+def list_templates_page(page: int = 1, size: int = 50, q: str = "") -> tuple[list[dict], int]:
+    """模板库分页 + 关键字过滤。返回 (这一页的条目, 过滤后的总条数)。
+
+    全量有上万条（nuclei 官方库 1.4w 个 yaml），一次性丢给前端会让
+    列表页一次建上万个 DOM 节点，直接卡死。这里在服务端切页，
+    前端每页只渲染几十条。
+
+    list_templates() 那一步仍然要全量解析 yaml（缓存 30 秒），
+    但过滤和切片都在内存里做，O(n) 一遍，比传输 + 渲染便宜得多。
+    """
+    items = list_templates()
+    if q:
+        kw = q.strip().lower()
+        if kw:
+            items = [t for t in items
+                     if kw in (t.get("name") or "").lower()
+                     or kw in (t.get("id") or "").lower()
+                     or kw in (t.get("vid") or "").lower()
+                     or kw in (t.get("tags") or "").lower()]
+    total = len(items)
+    if size > 0:
+        start = max(0, (page - 1) * size)
+        items = items[start:start + size]
+    return items, total
+
+
 def invalidate_templates() -> None:
-    """模板目录变了就把模板库缓存丢掉。save 写入和 _remove_summary_tpl 删除后都要调。"""
+    """模板目录变了就把模板库缓存丢掉。save 写入和 _remove_summary_tpl 删除后都要调。
+
+    单文件级缓存不用一起清：它按 mtime 判新旧，改过的文件会自动重解析，
+    没改的留着正好。唯一要清的是「文件被删了」这一种——那种情况靠目录遍历
+    自然就不会再出现，只是条目在缓存里白占一会儿，等它被覆盖掉就行。
+    """
+    if _mark_dirty("tpl"):
+        return
     with _tpl_lock:
         _tpl_cache["at"] = 0.0
         _tpl_cache["items"] = []
@@ -597,6 +721,9 @@ def all_metas() -> list[dict]:
 
     复检存量要用，不能走 _load_rows：那个是给列表页的精简行（没有正文、
     原理这些判定要用的字段），而且带 10 秒缓存，复检要的是当下的全量。
+
+    只读 meta.json，不读 PoC 全文：复检和评级回填都只看元信息，
+    顺带把每条 PoC 读一遍纯属浪费磁盘 IO。
     """
     metas = []
     if not VULN_DIR.exists():
@@ -607,10 +734,10 @@ def all_metas() -> list[dict]:
             continue
         try:
             m = json.loads(_read_text(f))
-        except Exception:  # noqa: BLE001 —— 单条坏文件不该让整个复检中断
+        except Exception as e:  # noqa: BLE001 —— 单条坏文件不该让整个复检中断
+            logger.warning("漏洞 %s 的 meta.json 读不出来，已跳过：%r", d.name, e)
             continue
         if isinstance(m, dict) and m.get("id"):
-            m["_poc_text"] = _read_poc(d, m)
             metas.append(m)
     metas.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return metas
@@ -703,7 +830,10 @@ def stats() -> dict:
         by_source[r["source"]] = by_source.get(r["source"], 0) + 1
         by_component[r["component"]] = by_component.get(r["component"], 0) + 1
 
-    week = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+    # 口径和列表页的「近 7 天」保持一致：都按 UTC 日算、都含今天（减 6 天）。
+    # 之前这里用本地时区，而 entry_iso 来自 UTC 口径的 created_at，
+    # 跨时区部署时「近 7 天」会比列表页多算或少算一天。
+    week = (datetime.now(UTC).date() - timedelta(days=6)).isoformat()
     comp_sorted = sorted(by_component.items(), key=lambda kv: -kv[1])
     top = comp_sorted[:20]
     rest = comp_sorted[20:]

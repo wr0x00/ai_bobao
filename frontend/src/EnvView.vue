@@ -119,9 +119,9 @@
       <p v-if="e.release" class="desc mono">发布包 <code>{{ e.release }}</code></p>
       <p v-if="e.cmd || e.run" class="desc mono">启动 <code>{{ e.cmd || e.run }}</code></p>
       <p v-if="e.ports && e.ports.length" class="desc">端口 {{ e.ports.join(', ') }}</p>
-      <div v-if="e.target_url" class="desc targetrow">
+      <div v-if="targetHref(e)" class="desc targetrow">
         靶站
-        <a class="target" :href="e.target_url" target="_blank" rel="noopener">{{ e.target_url }}</a>
+        <a class="target" :href="targetHref(e)" target="_blank" rel="noopener">{{ e.target_url }}</a>
         <button v-if="e.status === 'running'" class="mini" @click="togglePreview(e)">
           {{ previewId === e.id ? '收起预览' : '预览' }}
         </button>
@@ -156,8 +156,8 @@
         <button class="danger" @click="doDelete(e)" :disabled="busy">删除</button>
       </div>
       <!-- 站点预览：直接在页面里手工验证，不用切出去开新标签 -->
-      <iframe v-if="previewId === e.id && e.status === 'running' && e.target_url"
-              class="preview" :src="e.target_url"></iframe>
+      <iframe v-if="previewId === e.id && e.status === 'running' && targetHref(e)"
+              class="preview" :src="targetHref(e)"></iframe>
 
       <div v-if="detail && detail.id === e.id" class="detail">
         <div class="planrow"><span class="k">落盘目录</span><span class="mono">{{ detail.dir }}</span></div>
@@ -184,12 +184,13 @@
 
 defineOptions({ name: 'EnvView' })
 
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { agentChatStream, buildEnv, cancelEnv, clearSession, createSession, delEnv,
          downloadAgentExport, genPoc, getEnv, listEnvs, resolveEnvStream, startEnv,
          stopEnv, verifyEnv } from './api'
-import { makeThinkAppender, startThinkTimer } from './thinktimer'
+import { makeContentAppender, makeThinkAppender, startThinkTimer } from './thinktimer'
+import { safeUrl } from './safe'
 
 const route = useRoute()
 const router = useRouter()
@@ -235,6 +236,12 @@ function verifyText(rec) {
   const v = rec.reproduced
   const tag = v === true ? '✓ 已复现' : v === false ? '✗ 未复现' : '? 待人工确认'
   return `${tag} —— ${rec.verdict || ''}`
+}
+
+/** 靶站地址：外部数据，可能带 javascript: 之类。
+ *  过一遍 safeUrl，只放行 http/https，非法就当没有靶站。 */
+function targetHref(e) {
+  return safeUrl(e && e.target_url)
 }
 
 /** 拿库里这条漏洞的 PoC 真打这个环境（没起会顺手拉起来）。 */
@@ -515,11 +522,18 @@ function aiSay(role, content, steps) {
  *     不管这个搭建是从这台浏览器发起的还是后端/别的会话发起的；
  *  2. 状态一变就播报：搭建中 → 启动中 → 运行中 / 构建失败 / 已放弃。 */
 let bgTimer = null
+// 上一次轮询还在飞没落地的标记：慢响应时不让两次请求叠在一起。
+// 之前没有这道闸，后端一慢，setInterval 每 3 秒就压一个请求上去，
+// 请求越堆越多，最后响应全乱序，回来的是过期数据。
+let bgBusy = false
+// 上一次播报过的环境状态（id:status），用来判断状态有没有变
+let bgLast = ''
 
 function startBgWatch() {
   if (bgTimer) return
-  let last = ''
   bgTimer = setInterval(async () => {
+    if (bgBusy) return            // 上一次还没回来，这一轮直接跳过
+    bgBusy = true
     try {
       const r = await listEnvs()
       items.value = r.items || []
@@ -537,8 +551,8 @@ function startBgWatch() {
           '点「拒绝，停止」可立即终止全部任务。')
       }
       const sig = `${e.id}:${e.status}`
-      if (sig !== last) {
-        if (last) {
+      if (sig !== bgLast) {
+        if (bgLast) {
           const text = { building: '正在拉取程序本体/构建镜像…',
                          starting: '容器已创建，等服务真正监听…',
                          ready: `就绪：${e.component || ''} ${e.version || ''}`,
@@ -547,10 +561,20 @@ function startBgWatch() {
                          abandoned: `已放弃${e.reason ? '：' + e.reason : ''}` }[e.status] || e.status
           aiSay('sys', `〔进度〕${text}`)
         }
-        last = sig
+        bgLast = sig
       }
     } catch { /* 轮询失败不打扰用户 */ }
+    finally { bgBusy = false }
   }, 3000)
+}
+
+/** 停掉常驻监视。组件被 keep-alive 缓存时不会卸载，得在切走时手动停。 */
+function stopBgWatch() {
+  if (bgTimer) {
+    clearInterval(bgTimer)
+    bgTimer = null
+  }
+  bgBusy = false
 }
 
 // ── 站点预览 ──────────────────────────────────────────────
@@ -608,6 +632,14 @@ async function aiAsk(text = '') {
   aiSay('user', t)
   if (chatApprove(t)) return
   aiPending.value = true
+  // timer / thinkApp / contentApp 必须在 try 之外声明：finally 里要用。
+  // 之前 const timer 写在 try 块内，finally 块根本看不见它，一进来就抛
+  // ReferenceError，aiCtrl / aiPending 的清理永远执行不到，界面卡死在「暂停」态。
+  let timer = null
+  let thinkApp = null
+  let contentApp = null
+  const ctrl = new AbortController()
+  aiCtrl = ctrl
   try {
     if (!aiSid.value) {
       const s = await createSession('复现环境助手')
@@ -618,21 +650,22 @@ async function aiAsk(text = '') {
     // 直接改它的字段界面就会跟着动
     aiMsgs.value.push({ role: 'assistant', content: '', _live: true })
     const live = aiMsgs.value[aiMsgs.value.length - 1]
-    let lastField = ''
     let streamErr = ''
     const liveSteps = []
-    const ctrl = new AbortController()
-    aiCtrl = ctrl
     // 一上来就转起来：模型可能十几秒才吐第一帧，中间这段时间得让人看见它在动
-    const timer = startThinkTimer(live)
+    timer = startThinkTimer(live)
     // 思考增量可能有几千帧，攒着合并渲染，别让浏览器自己卡住
-    const thinkApp = makeThinkAppender(live, () => {
+    thinkApp = makeThinkAppender(live, () => {
       nextTick(() => {
         aiBox.value?.scrollTo({ top: aiBox.value.scrollHeight })
         // 思考文本自己也有滚动区，得跟着往下滚，否则新内容都堆在看不见的地方
         const tt = aiBox.value?.querySelector('.aithink[data-live] .thinktxt')
         if (tt) tt.scrollTop = tt.scrollHeight
       })
+    })
+    // 正文同理：每帧都直接改响应式对象，长回答会卡成幻灯片
+    contentApp = makeContentAppender(live, () => {
+      nextTick(() => aiBox.value?.scrollTo({ top: aiBox.value.scrollHeight }))
     })
     await agentChatStream([{ role: 'user', content: t }], ui, aiSid.value, {}, (ev) => {
       if (ev.type === 'think') {
@@ -641,51 +674,43 @@ async function aiAsk(text = '') {
         else thinkApp.append(ev.text)
       } else if (ev.type === 'text') {
         // 正文开始成形了，"正在推理"的提示就该让位给答复内容
-        timer.stop()
-        if (ev.reset) {
-          // 值回缩（理论上的兜底路径）：截回该字段标记处再重写
-          const marker = ev.field === 'thought' ? '〔思考〕' : '〔答复〕'
-          const mi = live.content.lastIndexOf(marker)
-          if (mi >= 0) live.content = live.content.slice(0, mi + marker.length)
-        }
-        if (ev.field !== lastField) {
-          live.content += (live.content ? '\n' : '') +
-            (ev.field === 'thought' ? '〔思考〕' : '〔答复〕')
-          lastField = ev.field
-        }
-        live.content += ev.text
-        nextTick(() => aiBox.value?.scrollTo({ top: aiBox.value.scrollHeight }))
+        timer?.stop()
+        contentApp.append(ev.text, ev.field, ev.reset)
       } else if (ev.type === 'step') {
         // 工具调用不再往正文里追加〔已执行〕行：收进折叠面板实时更新，
         // 展开能看到每次调了什么工具、传了什么参数、回了什么
         liveSteps.push(ev.step)
         live.steps = stepsView(liveSteps)
-        lastField = ''                      // 下一轮思考再进来时重新打标记
+        contentApp.breakField()                // 下一轮思考再进来时重新打标记
         nextTick(() => aiBox.value?.scrollTo({ top: aiBox.value.scrollHeight }))
       } else if (ev.type === 'done') {
         // 最终答复替换流式草稿（工具轮的思考过程不用留在正文里）
-        live.content = ev.reply
+        contentApp.setText(ev.reply)
         live.steps = stepsView(ev.steps)
         if (ev.session_id) aiSid.value = ev.session_id
         aiSent.value = ev.sent || null
         thinkApp.flush()
-        timer.stop()
+        timer?.stop()
         nextTick(() => aiBox.value?.scrollTo({ top: aiBox.value.scrollHeight }))
       } else if (ev.type === 'error') {
         streamErr = ev.message
         thinkApp.flush()
-        timer.stop()
+        timer?.stop()
       }
     }, { signal: ctrl.signal })
     if (streamErr) aiSay('fail', `出错了：${streamErr}`)
   } catch (e) {
-    // 用户点的「暂停」掐断的不算出错，别拿红色报错吓人
-    if (!aiCtrl || !aiCtrl.signal.aborted) {
+    // 用户点的「暂停」掐断的不算出错，别拿红色报错吓人。
+    // 判断用 ctrl 自己的 aborted 标志，别看全局 aiCtrl：
+    // aiStop() 会把 aiCtrl 置空，看它会让「暂停」永远被当成失败。
+    if (!ctrl.signal.aborted) {
       aiSay('fail', `出错了：${e.message}`)
     }
   } finally {
-    timer.stop()
-    aiCtrl = null
+    timer?.stop()
+    thinkApp?.flush()
+    contentApp?.flush()
+    if (aiCtrl === ctrl) aiCtrl = null
     aiPending.value = false
   }
 }
@@ -702,7 +727,8 @@ function aiStop() {
     aiCtrl = null
     aiSay('sys', '已暂停对话。想继续就再发一句。')
   }
-  aiPending.value = false
+  // aiPending 不在这里清：aiAsk() 的 finally 会收尾，提前清会和仍在收尾的
+  // aiAsk() 抢状态（新一轮请求刚起步就被关掉）。
 }
 
 /** 清空这个框（服务端的会话消息也一起清，免得 agent 还记着上一轮）。 */
@@ -815,6 +841,11 @@ onMounted(() => {
   // 常驻监视：刷新页面/切回来都能发现后台正在进行的搭建并自动接管播报
   startBgWatch()
 })
+// 本组件被 <keep-alive include="EnvView"> 缓存：切页面时不卸载，监视按设计继续跑
+// （搭建可能要几分钟，用户切去别的页面也得看得见进度）。
+// 但组件真的被销毁时必须把 interval 收掉，否则定时器会永远活着、
+// 一直往一个已经没人看的组件里灌数据。
+onUnmounted(() => stopBgWatch())
 watch(() => route.query.vid, (nv, ov) => {
   if (nv && nv !== ov && route.path === '/envs') autoBuildFromQuery()
 })

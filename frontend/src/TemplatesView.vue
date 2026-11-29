@@ -24,13 +24,19 @@
     <div class="toolbar">
       <div class="tabs">
         <button class="tab" :class="{ active: mode === 'local' }" @click="switchMode('local')">
-          本地模板库 <i>{{ local.length }}</i>
+          本地模板库 <i>{{ total }}</i>
         </button>
         <button class="tab" :class="{ active: mode === 'remote' }" @click="switchMode('remote')">
           远程模板库
         </button>
       </div>
       <span v-if="mode === 'local'" class="hint">目录 <code>{{ dir }}</code> 可直接 <code>nuclei -l</code> 跑</span>
+    </div>
+
+    <div v-if="mode === 'local'" class="filters">
+      <input v-model="kw" placeholder="按名称 / ID / tag 过滤" @keyup.enter="applyFilter" />
+      <button @click="applyFilter" :disabled="busy">过滤</button>
+      <span class="hint" v-if="kw">共 {{ total }} 条匹配</span>
     </div>
 
     <div v-if="mode === 'remote'" class="filters">
@@ -59,6 +65,13 @@
         <span v-if="t.requests != null" class="req">{{ t.requests }} 个请求</span>
       </div>
       <p class="desc">{{ t.description || t.path || t.file }}</p>
+    </div>
+
+    <!-- 分页条：模板库上万条，一次只渲染一页 -->
+    <div v-if="mode === 'local' && total > pageSize" class="pager">
+      <button :disabled="page <= 1" @click="goto(page - 1)">上一页</button>
+      <span class="pg">第 {{ page }} / {{ totalPages }} 页 · 共 {{ total }} 条</span>
+      <button :disabled="page >= totalPages" @click="goto(page + 1)">下一页</button>
     </div>
   </div>
 </template>
@@ -89,7 +102,15 @@ const error = ref('')
 const msg = ref('')
 const sync = ref({ cloned: false, local_templates: 0, last_imported: 0 })
 
+// 本地模板库分页。库里能到 1.4w 条，一次性渲染会建上万个 DOM 节点，页面直接卡死。
+// 分页放在服务端做（后端缓存了全量列表，切页只是切片），前端每页只渲染几十条。
+const page = ref(1)
+const pageSize = 50
+const total = ref(0)
+const kw = ref('')
+
 const rows = computed(() => (mode.value === 'local' ? local.value : remote.value))
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
 /** 刷新顶部的同步状态条。取不到就保持原样，这是辅助信息，不该打断主流程。 */
 async function loadSync() {
@@ -130,16 +151,34 @@ async function doSync(body) {
   }
 }
 
-/** 拉本地模板列表和模板目录路径。 */
+/** 拉本地模板列表和模板目录路径（分页）。 */
 async function loadLocal() {
   error.value = ''
   try {
-    const r = await listTemplates()
-    local.value = r.items
+    const r = await listTemplates({ page: page.value, size: pageSize, q: kw.value })
+    local.value = r.items || []
+    total.value = r.total ?? local.value.length
     dir.value = r.dir
+    // 后端返回的页号比请求的还大（库里条目被删了），拉回第一页
+    if (page.value > totalPages.value) {
+      page.value = totalPages.value
+    }
   } catch (e) {
     error.value = e.message
   }
+}
+
+/** 翻页。 */
+function goto(p) {
+  if (p < 1 || p > totalPages.value) return
+  page.value = p
+  loadLocal()
+}
+
+/** 关键字过滤：回到第一页再查。 */
+function applyFilter() {
+  page.value = 1
+  loadLocal()
 }
 
 /**
@@ -234,6 +273,10 @@ button:disabled { background: #374151; color: #cbd5e1; cursor: wait; border-colo
 .msg { color: #34d399; font-size: 13px; margin-bottom: 10px; }
 .error { color: #f87171; margin: 12px 0; }
 .empty { color: #8b93a1; padding: 40px 0; text-align: center; }
+
+/* 分页条 */
+.pager { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 18px 0 6px; }
+.pager .pg { color: #8b93a1; font-size: 12px; }
 
 .card { background: #171a21; border: 1px solid #262b36; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
 .card.link { cursor: pointer; }

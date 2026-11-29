@@ -32,6 +32,7 @@ DEFAULTS: dict = {
         "fetch_limit": 10,                     # 单个文章源最多取多少条
         "keep_days": 60,                       # 漏洞保留天数，超期的自动舍弃，0 = 不按日期筛
         "auto_translate": True,                # 入库时顺带把英文情报译成中文
+        "workers": 4,                          # 抓取流水线并发度（LLM/网络并行度）
     },
     "nuclei": {
         "repo": "projectdiscovery/nuclei-templates",
@@ -78,6 +79,7 @@ _ENV = {
 
 _INT_KEYS = {("llm", "timeout"), ("collect", "interval_minutes"),
              ("collect", "fetch_limit"), ("collect", "keep_days"),
+             ("collect", "workers"),
              ("nuclei", "remote_limit"), ("nuclei", "sync_limit"),
              ("lab", "timeout")}
 _BOOL_KEYS = {("nuclei", "fetch_remote"), ("nuclei", "gen_templates"),
@@ -163,6 +165,10 @@ def _validate(section: str, key: str, value):
         raise ValueError("模板库分支名不合法")
     if path == ("lab", "timeout") and value > 3600:
         raise ValueError("环境拉取超时不能超过 3600 秒")
+    if path == ("collect", "workers") and value > 16:
+        # 并发度开到很大容易被 LLM 端点限流，反而更慢。16 是上限，
+        # 和 main.py 的 MAX_COLLECT_WORKERS、agent 的工具白名单一致。
+        raise ValueError("抓取并发度不能超过 16")
     if path == ("lab", "root"):
         # 空串 = 用默认目录（data/lab_envs）。这里只做形状检查，不碰磁盘，
         # 目录能不能建由真正落盘的时候再说。

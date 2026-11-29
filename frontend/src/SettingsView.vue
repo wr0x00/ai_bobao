@@ -49,6 +49,11 @@
         <input v-model.number="collect.keep_days" type="number" min="0" max="3650" />
         <i>只保留最近这些天的漏洞，更早的直接舍弃；每轮抓取后自动清理一次，0 = 不按日期筛</i>
       </label>
+      <label>
+        <span>抓取并发度</span>
+        <input v-model.number="collect.workers" type="number" min="1" max="16" />
+        <i>一轮抓取里同时进行的任务数（抓正文 / 判定 / 生成各走各的并行度）。越大越快，但 LLM 端点可能限流</i>
+      </label>
       <label class="check">
         <input v-model="collect.auto_translate" type="checkbox" />
         <span>抓取入库时自动译成中文（标题 / 简介 / 原理）</span>
@@ -234,7 +239,7 @@ import { addSource, applyUpdate, checkUpdate, delSource, discoverSource, getSett
 import { safeUrl } from './safe'
 
 const llm = ref({ base: '', key: '', model: '', timeout: 60 })
-const collect = ref({ interval_minutes: 10, fetch_limit: 10, keep_days: 60, auto_translate: true })
+const collect = ref({ interval_minutes: 10, fetch_limit: 10, keep_days: 60, auto_translate: true, workers: 4 })
 const nuclei = ref({ repo: '', ref: 'main', sync_enabled: true, sync_limit: 0, remote_limit: 20, fetch_remote: true, gen_templates: true })
 const lab = ref({ root: '', docker_enabled: true, timeout: 600 })
 const configFile = ref('')
@@ -357,8 +362,10 @@ async function load() {
   try {
     const s = await getSettings()
     llm.value = { ...s.llm, key: '' }
-    collect.value = s.collect
-    nuclei.value = s.nuclei
+    // 合并而不是整体替换：后端少给一个键（比如老版本没 workers），
+    // 直接替换会让表单里少一项，提交时又变成 undefined
+    collect.value = { ...collect.value, ...(s.collect || {}) }
+    nuclei.value = { ...nuclei.value, ...(s.nuclei || {}) }
     lab.value = { ...lab.value, ...(s.lab || {}) }
     configFile.value = s.config_file
     keySet.value = s.key_set

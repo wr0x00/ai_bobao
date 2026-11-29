@@ -170,7 +170,7 @@ import {
     agentChatStream, clearSession, createSession, deleteSession, downloadAgentExport,
     getSession, listSessions, renameSession,
 } from './api'
-import { makeThinkAppender, startThinkTimer } from './thinktimer'
+import { makeContentAppender, makeThinkAppender, startThinkTimer } from './thinktimer'
 
 const SID_KEY = 'ai_bobao_agent_session'   // 当前会话 id
 const OLD_KEY = 'ai_bobao_agent_chat'      // 老版本存 localStorage 的对话，迁移用
@@ -185,6 +185,11 @@ const draft = ref('')
 const pending = ref(false)
 // 对话流的取消器：发送按钮在对话进行中变成暂停按钮，点了立刻掐断流
 let chatCtrl = null
+// 请求序号：每次发消息 +1。用来判断「我还是不是最新那一次」，
+// 暂停后马上重发时，旧请求的收尾不该把新请求的 pending 关掉。
+let reqSeq = 0
+// 会话切换序号：快速切会话时，只认最后一次 select 的结果
+let selSeq = 0
 const box = ref(null)
 const renaming = ref('')
 const renameText = ref('')
@@ -356,15 +361,19 @@ function setLocal(k, v) {
 /** 切到某个会话：内容从后端拉，不依赖前端缓存。 */
 async function select(id) {
     if (!id) return
+    const mySel = ++selSeq
     curId.value = id
     setLocal(SID_KEY, id)
     renaming.value = ''
     confirmDel.value = ''
     try {
         const d = await getSession(id)
+        // 快速连点几个会话时，晚到的旧响应会把新会话的界面覆盖掉
+        if (mySel !== selSeq) return
         msgs.value = (d.messages || []).map(toView)
         curTitle.value = d.title || ''
     } catch {
+        if (mySel !== selSeq) return
         msgs.value = []
         curTitle.value = ''
     }
@@ -463,75 +472,87 @@ async function ask(text) {
     if (!curId.value) await newSession()
     if (!curId.value) return
     const body = text.slice(0, MSG_MAX)
+    const sid = curId.value
+    const myReq = ++reqSeq
     msgs.value.push({ role: 'user', content: body })
     pending.value = true
+    // timer / thinkApp 必须在 try 之外声明：finally 里要用。
+    // 之前把 const timer 写在 try 块内，finally 块根本看不见它，
+    // 一进来就抛 ReferenceError，chatCtrl / pending 的清理永远执行不到，
+    // 界面卡在「暂停」态。
+    let timer = null
+    let thinkApp = null
+    let contentApp = null
+    const ctrl = new AbortController()
+    chatCtrl = ctrl
     try {
         // 先占一条消息，事件到了往里追加；从数组取回的是响应式代理，改字段即生效
         msgs.value.push({ role: 'assistant', content: '', _live: true })
         const live = msgs.value[msgs.value.length - 1]
-        let lastField = ''
         let streamErr = ''
         const liveSteps = []
-        const ctrl = new AbortController()
-        chatCtrl = ctrl
         // 一上来就转起来：模型可能十几秒才吐第一帧，中间这段时间得让人看见它在动
-        const timer = startThinkTimer(live)
+        timer = startThinkTimer(live)
         // 思考增量可能有几千帧，攒着合并渲染，别让浏览器自己卡住
-        const thinkApp = makeThinkAppender(live, () => {
+        thinkApp = makeThinkAppender(live, () => {
             nextTick(() => {
                 const tt = box.value?.querySelector('.think[data-live] .thinktxt')
                 if (tt) tt.scrollTop = tt.scrollHeight
             })
         })
-        await agentChatStream([{ role: 'user', content: body }], uiContext(), curId.value,
+        // 正文同理：每帧都直接改响应式对象的话，长回答会卡成幻灯片
+        contentApp = makeContentAppender(live, () => {
+            nextTick(() => {
+                const bb = box.value
+                if (bb) bb.scrollTop = bb.scrollHeight
+            })
+        })
+        await agentChatStream([{ role: 'user', content: body }], uiContext(), sid,
             chatOpts(), (ev) => {
+            // 请求序号对不上说明用户已经换了会话/发了新一轮，旧响应直接丢弃
+            if (myReq !== reqSeq) return
             if (ev.type === 'think') {
                 // 模型思考过程：实时上屏，跟答复正文分开显示
                 if (ev.reset) thinkApp.reset()
                 else thinkApp.append(ev.text)
             } else if (ev.type === 'text') {
                 // 正文开始成形了，"正在推理"的提示就该让位给答复内容
-                timer.stop()
-                if (ev.reset) {
-                    const marker = ev.field === 'thought' ? '〔思考〕' : '〔答复〕'
-                    const mi = live.content.lastIndexOf(marker)
-                    if (mi >= 0) live.content = live.content.slice(0, mi + marker.length)
-                }
-                if (ev.field !== lastField) {
-                    live.content += (live.content ? '\n' : '') +
-                        (ev.field === 'thought' ? '〔思考〕' : '〔答复〕')
-                    lastField = ev.field
-                }
-                live.content += ev.text
+                timer?.stop()
+                contentApp.append(ev.text, ev.field, ev.reset)
             } else if (ev.type === 'step') {
                 // 工具调用收进折叠面板实时更新，不往正文里追加〔已执行〕行
                 liveSteps.push(ev.step)
                 live.steps = stepsView(liveSteps)
-                lastField = ''
+                contentApp.breakField()
             } else if (ev.type === 'done') {
-                live.content = ev.reply
+                contentApp.setText(ev.reply)
                 live.steps = stepsView(ev.steps)
                 if (ev.session_id) curId.value = ev.session_id
                 if (ev.sent) sent.value = ev.sent
                 thinkApp.flush()
-                timer.stop()
+                timer?.stop()
             } else if (ev.type === 'error') {
                 streamErr = ev.message
                 thinkApp.flush()
-                timer.stop()
+                timer?.stop()
             }
         }, { signal: ctrl.signal })
         if (streamErr) msgs.value.push({ role: 'fail', error: streamErr })
         await refreshList()
     } catch (e) {
-        // 用户点的「暂停」掐断的不算出错，别拿红色报错吓人
-        if (!chatCtrl || !chatCtrl.signal.aborted) {
+        // 用户点的「暂停」掐断的不算出错，别拿红色报错吓人。
+        // 判断用 ctrl 自己的 aborted 标志，别看全局 chatCtrl：
+        // stop() 会把 chatCtrl 置空，看它会让「暂停」永远被当成失败。
+        if (!ctrl.signal.aborted) {
             msgs.value.push({ role: 'fail', error: e.message })
         }
     } finally {
-        timer.stop()
-        chatCtrl = null
-        pending.value = false
+        timer?.stop()
+        thinkApp?.flush()
+        contentApp?.flush()
+        if (chatCtrl === ctrl) chatCtrl = null
+        // 只有本轮仍是最新请求时才收尾，避免把新一轮的 pending 提前关掉
+        if (myReq === reqSeq) pending.value = false
     }
 }
 
@@ -542,7 +563,8 @@ function stop() {
         chatCtrl = null
         msgs.value.push({ role: 'sys', content: '已暂停对话。想继续就再发一句。' })
     }
-    pending.value = false
+    // pending 不在这里清：ask() 的 finally 会按请求序号收尾，
+    // 提前清会和仍在收尾的 ask() 抢状态。
 }
 
 /** 导出的 JSON 走 blob 下载：接口要求自定义头，不能用裸链接。 */
@@ -554,9 +576,12 @@ async function dl(file) {
     }
 }
 
-watch(msgs, () => {
+// 只盯消息条数，不做 deep watch：
+// deep watch 会在每次流式改字时把整个消息数组（连同每条的长文本）遍历一遍，
+// 长会话下光这一项就够卡了。正文滚动由内容追加器自己负责。
+watch(() => msgs.value.length, () => {
     nextTick(() => box.value?.scrollTo({ top: box.value.scrollHeight, behavior: 'smooth' }))
-}, { deep: true })
+})
 </script>
 
 <style scoped>

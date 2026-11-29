@@ -46,7 +46,7 @@ import net
 import nuclei_sync
 import security
 import store
-from llm import field_so_far, get_llm
+from llm import FieldScanner, get_llm
 
 logger = logging.getLogger("ai_bobao.lab_env")
 
@@ -527,6 +527,8 @@ def plan_env_stream(vid: str, llm=None):
 
     shown: dict[str, str] = {}
     chunks: list[str] = []
+    # 增量扫描：每段新文本只解一次，不用每来一段就把全文重扫一遍
+    scanner = FieldScanner(_PLAN_STREAM_FIELDS)
     try:
         for kind, piece in llm.chat_stream_parts(_plan_messages(v), json_mode=True):
             if kind == "think":
@@ -535,11 +537,14 @@ def plan_env_stream(vid: str, llm=None):
             if kind == "reset":
                 # 上一轮只吐了思考就断了、要重试：让前端把思考清空重来
                 yield {"type": "think", "text": "", "reset": True}
+                chunks.clear()
+                shown.clear()
+                scanner.reset()
                 continue
             chunks.append(piece)
-            raw = "".join(chunks)
+            scanner.feed(piece)
             for f in _PLAN_STREAM_FIELDS:
-                val = field_so_far(raw, f)
+                val = scanner.value(f)
                 if val and val != shown.get(f):
                     shown[f] = val
                     yield {"type": "field", "field": f, "text": val}

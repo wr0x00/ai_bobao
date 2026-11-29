@@ -15,6 +15,7 @@ collect:
   fetch_limit: 10                   # 单个文章源每轮最多取多少条
   keep_days: 60                     # 漏洞保留天数，超期自动舍弃，0 = 不按日期筛
   auto_translate: true              # 入库时顺带把英文情报译成中文
+  workers: 4                        # 抓取流水线并发度（LLM/网络并行度），1-16
 nuclei:
   repo: projectdiscovery/nuclei-templates
   ref: main

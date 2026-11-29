@@ -104,7 +104,7 @@ from analyzer import (
 )
 from config import NUCLEI_CACHE_DIR
 from llm import LLM, get_llm
-from store import get_vuln, list_templates, list_vulns
+from store import get_vuln, list_templates_page, list_vulns
 
 logger = logging.getLogger("ai_bobao")
 
@@ -122,6 +122,7 @@ MAX_BACKFILL_IDS = 20        # 批量翻译一次最多指定几条 ID
 MAX_RECHECK = 2000           # 存量复检一次最多处理几条
 MAX_LLM_TIMEOUT = 600        # LLM 超时上限（秒）
 MAX_INTERVAL_MINUTES = 1440  # 定时间隔上限（一天）
+MAX_COLLECT_WORKERS = 16     # 抓取流水线并发度上限（LLM/网络并行度）
 
 # 限流配额：每分钟多少次。单窗口、进程内计数，只为本机自用场景兜底。
 RATE_READ = 300
@@ -378,6 +379,7 @@ class CollectSettings(BaseModel):
     fetch_limit: int | None = Field(default=None, ge=1, le=MAX_PAGE_SIZE)
     keep_days: int | None = Field(default=None, ge=0, le=3650)
     auto_translate: bool | None = None
+    workers: int | None = Field(default=None, ge=1, le=MAX_COLLECT_WORKERS)
 
 
 class NucleiSettings(BaseModel):
@@ -803,9 +805,18 @@ def nuclei_sync_run(req: SyncReq):
 
 
 @app.get("/api/nuclei/templates")
-def api_templates():
-    """本地模板库：生成的和拉来的都在这，整个目录可直接 nuclei -l 跑。"""
-    return {"dir": config.NUCLEI_TPL_DIR.name, "items": list_templates()}
+def api_templates(
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
+    q: str = Query(default="", max_length=MAX_Q_LEN),
+):
+    """本地模板库：生成的和拉来的都在这，整个目录可直接 nuclei -l 跑。
+
+    模板库能到上万条，全量返回会把列表页拖垮，所以服务端分页 + 关键字过滤。
+    """
+    items, total = list_templates_page(page, size, q)
+    return {"dir": config.NUCLEI_TPL_DIR.name, "items": items,
+            "total": total, "page": page, "size": size}
 
 
 @app.get("/api/nuclei/remote")

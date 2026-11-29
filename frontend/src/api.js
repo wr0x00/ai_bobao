@@ -98,7 +98,7 @@ export const runCollect = () => post('/api/collect')
 export const collectStatus = () => req('/api/collect/status')
 
 // ── nuclei 双向通道 ──────────────────────────────────────
-export const listTemplates = () => req('/api/nuclei/templates')
+export const listTemplates = (q = {}) => req(`/api/nuclei/templates?${query(q)}`)
 
 // 模板库增量同步：git diff 出新增/修改的模板，原样入库不过 LLM
 export const syncStatus = () => req('/api/nuclei/sync')

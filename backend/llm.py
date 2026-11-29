@@ -386,5 +386,134 @@ def field_so_far(raw: str, field: str) -> str:
     return "".join(out)
 
 
+class FieldScanner:
+    """增量抠 JSON 字段值：新到的片段只扫一次，整体 O(n)。
+
+    field_so_far 每次调用都要从字符串开头重扫一遍。流式下一段一段喂进来，
+    就是 O(n²)——agent 一次几千字的答复，光重扫就能白烧掉一秒多 CPU。
+    这里每个字段记一个游标，只处理新长出来的那部分。
+
+    每个字段独立走三个阶段：
+      0 找键    —— 键名可能跨片边界，用 carry 窗口把上一片尾巴接住
+      1 找值起点 —— 跳过空白和冒号，认出值的引号
+      2 读值    —— 逐字符解转义，只解新到的部分；尾部转义没写完就留着等下一片
+
+    用法：feed(chunk) 灌新片段 → delta(field) 取自上次以来新长出来的部分
+    （调用方按增量拼接即可，不用每次重取全量）→ value(field) 取全量。
+    """
+
+    _MAP = {'"': '"', "\\": "\\", "/": "/", "n": "\n", "t": "\t",
+            "r": "\r", "b": "\b", "f": "\f"}
+
+    def __init__(self, fields):
+        self._fields = list(fields)
+        self._phase = {f: 0 for f in fields}   # 0 找键 1 找值起点 2 读值 3 结束 4 无效
+        self._carry = {f: "" for f in fields}   # 找键阶段的跨片窗口
+        self._pend = {f: "" for f in fields}    # 阶段 1/2 还没消化的文本
+        self._out = {f: [] for f in fields}     # 已解出的字符
+        self._cut = {f: 0 for f in fields}      # 已交付的字符数（delta 游标）
+
+    def feed(self, piece: str) -> None:
+        if not piece:
+            return
+        for f in self._fields:
+            self._advance(f, piece)
+
+    def reset(self) -> None:
+        """清空全部状态（上游重试、字段重新开始时用）。"""
+        for f in self._fields:
+            self._phase[f] = 0
+            self._carry[f] = ""
+            self._pend[f] = ""
+            self._out[f] = []
+            self._cut[f] = 0
+
+    def value(self, field: str) -> str:
+        """该字段目前已解出的完整值。"""
+        return "".join(self._out.get(field, ()))
+
+    def delta(self, field: str) -> str:
+        """该字段自上次调用以来新长出来的部分，并推进交付游标。"""
+        out = self._out.get(field)
+        if not out:
+            return ""
+        cut = self._cut[field]
+        if len(out) <= cut:
+            return ""
+        d = "".join(out[cut:])
+        self._cut[field] = len(out)
+        return d
+
+    def _advance(self, f: str, piece: str) -> None:
+        ph = self._phase[f]
+        if ph >= 3:
+            return
+        if ph == 0:
+            needle = '"%s"' % f
+            carry = self._carry[f]
+            probe = carry + piece
+            i = probe.find(needle)
+            if i < 0:
+                # 没找到：留 len(needle)-1 个尾巴，下一片来接住跨界的键名
+                keep = len(needle) - 1
+                self._carry[f] = probe[-keep:] if keep > 0 else ""
+                return
+            self._pend[f] = probe[i + len(needle):]
+            self._carry[f] = ""
+            self._phase[f] = 1
+            self._consume(f)
+            return
+        self._pend[f] += piece
+        self._consume(f)
+
+    def _consume(self, f: str) -> None:
+        if self._phase[f] == 1:
+            s = self._pend[f]
+            j = 0
+            while j < len(s) and (s[j].isspace() or s[j] == ":"):
+                j += 1
+            if j >= len(s):
+                return                       # 冒号还没来，等下一片
+            if s[j] != '"':
+                self._phase[f] = 4           # 值不是字符串，这条字段没戏
+                self._pend[f] = ""
+                return
+            self._pend[f] = s[j + 1:]
+            self._phase[f] = 2
+        if self._phase[f] != 2:
+            return
+        out = self._out[f]
+        s = self._pend[f]
+        n = len(s)
+        i = 0
+        while i < n:
+            ch = s[i]
+            if ch == "\\":
+                if i + 1 >= n:
+                    break                    # 尾部转义没写完，等下一片
+                nxt = s[i + 1]
+                if nxt in self._MAP:
+                    out.append(self._MAP[nxt])
+                    i += 2
+                    continue
+                if nxt == "u":
+                    if i + 6 > n:
+                        break                # \\uXXXX 不完整，等下一片
+                    try:
+                        out.append(chr(int(s[i + 2:i + 6], 16)))
+                    except ValueError:
+                        pass
+                    i += 6
+                    continue
+                self._phase[f] = 3           # 不认识的转义，到此为止
+                break
+            if ch == '"':
+                self._phase[f] = 3           # 值结束
+                break
+            out.append(ch)
+            i += 1
+        self._pend[f] = s[i:]
+
+
 def get_llm() -> LLM:
     return LLM()

@@ -16,6 +16,8 @@ nuclei 通道：
 """
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import config
@@ -23,6 +25,7 @@ import content_judge
 import crawler
 import nuclei_sync
 import nuclei_tpl
+import security
 import store
 import translate
 from llm import LLM, get_llm
@@ -242,6 +245,69 @@ def pull_templates(limit: int = 0, severity: str = "", tag: str = "") -> dict:
     return {"fetched": len(items), "saved": saved, "skipped": skipped, "expired": expired}
 
 
+def _workers() -> int:
+    """流水线并发度。取 collect.workers，默认 4，封顶 16。
+
+    保守是有道理的：LLM 端点普遍有并发限流，超了会 429。llm.py 对 429 会自动
+    重试（退避 2s 一次），但重试救不回来被端点整片限死的并发，所以别开太大。
+    """
+    try:
+        n = int(config.get("collect", "workers") or 4)
+    except (TypeError, ValueError):
+        n = 4
+    return max(1, min(n, 16))
+
+
+def _tpl_result(it: dict, tpl, llm, keep_days: int, do_zh: bool) -> dict:
+    """模板库条目：模板本身就是最规范的探测逻辑，不过判定、不生成，只中文化。"""
+    meta, poc, yaml_text = from_template(tpl)
+    meta.update({"id": it["id"], "source": it["source"], "cvss": it.get("cvss"),
+                 "published": it.get("published", "")})
+    if store.too_old(meta, keep_days):
+        return {"status": "expired"}
+    if do_zh:
+        translate.translate_and_fill(meta, llm)     # 模板条目是英文，入库前先中文化
+    return {"status": "ok", "meta": meta, "poc": poc, "yaml_text": yaml_text}
+
+
+def _article_result(it: dict, verdict: dict, llm, keep_days: int, gen_tpl: bool) -> dict:
+    """文章条目：生成成稿 → 可选生成 nuclei 模板。
+
+    llm_generate 和 nuclei_tpl.convert 各自是一次 LLM 往返，加起来好几秒；
+    这段整体放进线程池并发跑，单轮耗时从"条数 × 秒"降到"秒 × 批数"。
+    """
+    content = it.get("content") or ""
+    poc = it.get("_poc_resolved")
+    gen = llm_generate(llm, it, content, poc)
+    if gen.get("fallback"):
+        return {"status": "rejected", "reason": "内容判定通过，但模型没给出成稿"}
+
+    # 不硬写 translated：LLM 挂掉时 name 是原文标题（exploit-db 全是英文），
+    # 谎报已译会让回填永远跳过它。need_translate 自己按有没有汉字判断。
+    # level 只收认可的四个值；模型给了奇怪的值就留空，落库后按 CVSS 划线兜底
+    lv = str(gen.get("level") or "").strip()
+    meta = {"id": it["id"], "name": gen["name"], "source": it["source"],
+            "summary": gen["summary"], "principle": gen["principle"],
+            "attack_scope": gen["attack_scope"], "cvss": it.get("cvss"),
+            "level": lv if lv in _LEVELS_OK else "",
+            "published": it.get("published", ""), "refs": it.get("refs", []),
+            "component": verdict.get("component", ""),
+            "poc_source": "article" if poc else "ai"}
+    poc = gen["poc"]
+    yaml_text = ""
+    tpl_status = ""
+    if gen_tpl:
+        r = nuclei_tpl.convert(meta, poc, llm=llm)
+        if r["ok"]:
+            yaml_text = r["yaml"]
+            tpl_status = "ok"
+        else:
+            tpl_status = "skip"
+            logger.info("%s 未生成模板：%s", it["id"], r["reason"])
+    return {"status": "ok", "meta": meta, "poc": poc, "yaml_text": yaml_text,
+            "tpl": tpl_status}
+
+
 def run_collect() -> dict:
     """完整流水线：爬文章 → 抓正文 → 内容性质判定 → AI 生成 → nuclei 模板 → 落文件库。
 
@@ -252,84 +318,127 @@ def run_collect() -> dict:
     - 模型给不出成稿（llm_generate 走了兜底）同样不收，兜底名进库只会污染列表
 
     判断"漏洞好不好用"仍然交给看到播报的人，模型只负责分清这是不是漏洞情报。
+
+    分成五段跑，每段各用各的并发口径：
+      0 去重 + 保留期（本地 IO，主线程）
+      1 抓正文（网络 IO，线程池）
+      2 内容判定（批量提问 + 并发批次）
+      3 生成 + 模板 + 翻译（LLM 往返，线程池）
+      4 落盘（主线程，攒批失效缓存）
+    计数全部由主线程聚合，worker 只返回结果字典，不碰共享计数器。
     """
     items = fetch_all()
     llm = get_llm()
     keep_days = config.get("collect", "keep_days") or 0
-    kept = skipped = tpl_ok = tpl_skip = expired = rejected = 0
+    workers = _workers()
+    gen_tpl = bool(config.get("nuclei", "gen_templates"))
+    do_zh = bool(config.get("collect", "auto_translate"))
+    known = store.existing_ids()
+
+    # ── 阶段 0：去重 + 保留期。都是廉价本地操作，留主线程 ──
+    articles: list[dict] = []       # 文章条目
+    tpl_jobs: list[tuple] = []      # 模板库条目
+    skipped = expired = 0
     for it in items:
-        if store.get_vuln(it["id"]):        # 已收录 → 去重跳过
+        vid = security.normalize_vid(it.get("id") or "")
+        if vid in known:
             skipped += 1
             continue
-
         tpl = it.pop("_nuclei", None)       # 来自 nuclei 模板库的条目
         if tpl is not None:
-            meta, poc, yaml_text = from_template(tpl)
-            meta.update({"id": it["id"], "source": it["source"], "cvss": it.get("cvss"),
-                         "published": it.get("published", "")})
-        else:
-            # 文章条目的日期在 fetch 时就定了，先判保留期：过期的不该先花钱爬正文、
-            # 调 LLM 生成，再被丢掉。标题里的 CVE 年份和 published 都在 it 上，
-            # 够 entry_date 判了。
-            if store.too_old(it, keep_days):
-                expired += 1
-                logger.info("跳过 %s：已超出保留期（%s）", it["id"], store.entry_date(it)[0])
-                continue
-            pre_poc = it.pop("_poc", None)  # mock 样本预置的现成 PoC
-            content, poc = crawler.fetch_article_content(it.get("link", "")) \
-                if it.get("link") else ("", None)
-            poc = poc or pre_poc
-
-            # 内容性质判定。站点是安全社区不代表每篇文章都是漏洞：先知上既有
-            # 漏洞分析也有比赛 WriteUp，只按日期筛会把《XX 大赛 WriteUp》播出去。
-            # 判不准就不收，下一轮再抓；这里没有关键词兜底，因为关键词表写死就
-            # 一定有漏网和误杀。
-            verdict = content_judge.judge(llm, it, content)
-            if not verdict["is_vuln"]:
-                rejected += 1
-                logger.info("不收 %s：%s（%s）", it["id"],
-                            verdict["reason"] or "非漏洞情报", verdict["kind"])
-                continue
-
-            gen = llm_generate(llm, it, content, poc)
-            if gen.get("fallback"):
-                rejected += 1
-                logger.warning("不收 %s：内容判定通过，但模型没给出成稿，"
-                               "留着兜底条目只会污染列表", it["id"])
-                continue
-
-            # 不硬写 translated：LLM 挂掉时 name 是原文标题（exploit-db 全是英文），
-            # 谎报已译会让回填永远跳过它。need_translate 自己按有没有汉字判断。
-            # level 只收认可的四个值；模型给了奇怪的值就留空，落库后按 CVSS 划线兜底
-            lv = str(gen.get("level") or "").strip()
-            meta = {"id": it["id"], "name": gen["name"], "source": it["source"],
-                    "summary": gen["summary"], "principle": gen["principle"],
-                    "attack_scope": gen["attack_scope"], "cvss": it.get("cvss"),
-                    "level": lv if lv in _LEVELS_OK else "",
-                    "published": it.get("published", ""), "refs": it.get("refs", []),
-                    "component": verdict["component"],
-                    "poc_source": "article" if poc else "ai"}
-            poc = gen["poc"]
-            yaml_text = ""
-            if config.get("nuclei", "gen_templates"):
-                r = nuclei_tpl.convert(meta, poc, llm=llm)
-                if r["ok"]:
-                    yaml_text = r["yaml"]
-                    tpl_ok += 1
-                else:
-                    tpl_skip += 1
-                    logger.info("%s 未生成模板：%s", it["id"], r["reason"])
-
-        if store.too_old(meta, keep_days):   # 模板条目的日期要等 from_template 出来才有
-            expired += 1
-            logger.info("跳过 %s：已超出保留期（%s）", it["id"], store.entry_date(meta)[0])
+            tpl_jobs.append((it, tpl))
             continue
-        if tpl is not None:
-            translate.translate_and_fill(meta, llm)   # 模板条目是英文，入库前先中文化
-        vid = store.save(meta, poc, "python", yaml_text)
-        logger.info("已收录 %s :: %s（poc 来源 %s，nuclei 模板 %s）",
-                    vid, meta["name"], meta["poc_source"], "有" if yaml_text else "无")
-        kept += 1
+        # 文章条目的日期在 fetch 时就定了，先判保留期：过期的不该先花钱爬正文、
+        # 调 LLM 生成，再被丢掉。标题里的 CVE 年份和 published 都在 it 上，
+        # 够 entry_date 判了。
+        if store.too_old(it, keep_days):
+            expired += 1
+            logger.info("跳过 %s：已超出保留期（%s）", it["id"], store.entry_date(it)[0])
+            continue
+        articles.append(it)
+
+    # ── 阶段 1：并发抓正文（纯网络等待，是整条流水线里最慢的一段）──
+    def _fetch(it: dict) -> dict:
+        pre_poc = it.pop("_poc", None)  # mock 样本预置的现成 PoC
+        content, poc = crawler.fetch_article_content(it.get("link", "")) \
+            if it.get("link") else ("", None)
+        it["content"] = content         # judge_many 读 item.get("content","")
+        it["_poc_resolved"] = poc or pre_poc
+        return it
+
+    if articles:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            list(ex.map(_fetch, articles))
+
+    # ── 阶段 2：内容性质判定。批量提问（一次问 8 条）+ 并发批次 ──
+    # 站点是安全社区不代表每篇文章都是漏洞：先知上既有漏洞分析也有比赛 WriteUp，
+    # 只按日期筛会把《XX 大赛 WriteUp》播出去。判不准就不收，下一轮再抓；
+    # 这里没有关键词兜底，因为关键词表写死就一定有漏网和误杀。
+    verdicts = content_judge.judge_many(llm, articles, batch=8, workers=workers) \
+        if articles else {}
+    rejected = 0
+    judge_jobs = []
+    for it in articles:
+        v = verdicts.get(it["id"])
+        if not v or not v.get("is_vuln"):
+            # 模型没回这条 = 判不了。和单条 judge 失败一个口径：宁可漏收不误收。
+            rejected += 1
+            logger.info("不收 %s：%s", it["id"],
+                        (v or {}).get("reason") or "模型未给出判定")
+            continue
+        judge_jobs.append((it, v))
+
+    # ── 阶段 3：生成 + 模板 + 翻译。LLM 往返，全部并发 ──
+    results: list[dict] = []
+    if judge_jobs or tpl_jobs:
+        def _safe(fn, *a):
+            try:
+                return fn(*a)
+            except Exception as e:  # noqa: BLE001 —— 单条失败不该带塌整轮
+                logger.warning("处理条目失败：%r", e)
+                return {"status": "rejected", "reason": f"处理失败：{e}"}
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_safe, _article_result, it, v, llm, keep_days, gen_tpl)
+                    for it, v in judge_jobs]
+            futs += [ex.submit(_safe, _tpl_result, it, tpl, llm, keep_days, do_zh)
+                     for it, tpl in tpl_jobs]
+            for f in futs:
+                results.append(f.result())
+
+    # ── 阶段 4：落盘。写盘留在主线程（每条一个目录，串行最省心），
+    #    整轮攒批失效缓存：不然几十次 save 会把列表缓存反复作废，
+    #    正好在轮询的前端每个请求都要重扫一遍全库 meta.json ──
+    kept = tpl_ok = tpl_skip = 0
+    with store.batched():
+        for r in results:
+            status = r.get("status")
+            if status == "expired":
+                expired += 1
+                continue
+            if status != "ok":
+                rejected += 1
+                continue
+            meta, poc, yaml_text = r["meta"], r["poc"], r["yaml_text"]
+            if store.too_old(meta, keep_days):   # 条目的日期要等 meta 出来才有
+                expired += 1
+                logger.info("跳过 %s：已超出保留期（%s）",
+                            meta.get("id"), store.entry_date(meta)[0])
+                continue
+            try:
+                vid = store.save(meta, poc, "python", yaml_text)
+            except Exception as e:  # noqa: BLE001 —— 落盘失败只丢这一条
+                logger.warning("落盘失败 %s：%r", meta.get("id"), e)
+                rejected += 1
+                continue
+            logger.info("已收录 %s :: %s（poc 来源 %s，nuclei 模板 %s）",
+                        vid, meta["name"], meta.get("poc_source"),
+                        "有" if yaml_text else "无")
+            kept += 1
+            if r.get("tpl") == "ok":
+                tpl_ok += 1
+            elif r.get("tpl") == "skip":
+                tpl_skip += 1
     try:
         rate_backfill(llm, limit=20)     # 抓取轮顺手给存量补评级；独立试错不影响主流程
     except Exception as e:  # noqa: BLE001 —— 评级是锦上添花，绝不让整轮报错
@@ -342,6 +451,9 @@ def run_collect() -> dict:
 # 评过失败/无效回答的条目记在内存里，本轮进程内不再重试，免得每次抓取
 # 都在同一批最难的条目上空烧额度。重启进程（每天一关一开）会重新给机会。
 _RATE_TRIED: set[str] = set()
+# 评级回填和复检可能并发跑（都归 _collect_lock 管，但评级回填也会被单独接口调），
+# 集合的读写要加锁：set 的 add 和 in 的组合不是原子的。
+_RATE_LOCK = threading.Lock()
 
 
 def rate_backfill(llm: LLM | None = None, limit: int = 20) -> int:
@@ -350,31 +462,48 @@ def rate_backfill(llm: LLM | None = None, limit: int = 20) -> int:
     每条只要一个词的答案，prompt 很短；失败/模型跑偏就跳过并标记已试，
     下一轮抓取继续补下一批。limit 控制单轮的调用数（默认 20），
     全靠多轮积少成多补完整个库，不指望一口气评完 800+ 条。
+
+    评级的往返是纯网络等待，串行等于把每条的延迟叠加起来，所以并发问。
+    写盘（patch_meta）留主线程统一做，还能把列表缓存的失效攒成一次。
     """
-    todo = store.ids_missing_level(limit + len(_RATE_TRIED))
-    todo = [vid for vid in todo if vid not in _RATE_TRIED][:limit]
+    llm = llm or get_llm()
+    with _RATE_LOCK:
+        tried = set(_RATE_TRIED)
+    # 一次全库扫描拿齐 meta：以前对每条都 get_vuln，那会把 PoC 全文也读一遍，
+    # 评级只需要 name/summary/principle。
+    metas = {m["id"]: m for m in store.all_metas()}
+    todo = [vid for vid, m in metas.items()
+            if store.level_of(m) == "未评级" and vid not in tried][:limit]
     if not todo:
         return 0
-    llm = llm or get_llm()
-    rated = 0
+    briefs = []
     for vid in todo:
-        v = store.get_vuln(vid)
-        if not v:
-            _RATE_TRIED.add(vid)
-            continue
-        brief = json.dumps({"name": v.get("name"),
-                            "summary": str(v.get("summary") or "")[:200],
-                            "principle": str(v.get("principle") or "")[:400]},
-                           ensure_ascii=False)
+        m = metas[vid]
+        briefs.append((vid, json.dumps({"name": m.get("name"),
+                                        "summary": str(m.get("summary") or "")[:200],
+                                        "principle": str(m.get("principle") or "")[:400]},
+                                       ensure_ascii=False)))
+
+    def _ask(brief) -> tuple[str, str]:
+        vid, text = brief
         try:
-            r = llm.chat(_RATE_SYS, brief)
-            lv = str(r.get("level") or "").strip()
-            if lv in _LEVELS_OK and store.patch_meta(vid, {"level": lv}):
-                rated += 1
+            r = llm.chat(_RATE_SYS, text)
+            return vid, str(r.get("level") or "").strip()
         except Exception as e:  # noqa: BLE001 —— 单条评级失败只跳过，不抬走整轮
             logger.debug("评级失败 %s：%r", vid, e)
-        finally:
-            _RATE_TRIED.add(vid)
+            return vid, ""
+
+    rated = 0
+    levels: list[tuple[str, str]] = []
+    with ThreadPoolExecutor(max_workers=min(_workers(), len(briefs))) as ex:
+        for vid, lv in ex.map(_ask, briefs):
+            levels.append((vid, lv))
+    with store.batched():          # 整批只失效一次缓存
+        for vid, lv in levels:
+            if lv in _LEVELS_OK and store.patch_meta(vid, {"level": lv}):
+                rated += 1
+    with _RATE_LOCK:
+        _RATE_TRIED.update(vid for vid, _ in levels)
     logger.info("存量评级补全 %s/%s 条（已试 %s）", rated, len(todo), len(_RATE_TRIED))
     return rated
 
@@ -392,11 +521,15 @@ def recheck_library(limit: int = 0, llm=None) -> dict:
     limit=0 表示全库复检；处理量按 limit 截断，够先看效果了。nuclei 模板库
     来的条目（id 以 nuclei- 开头、poc_source 为 nuclei）跳过复检——模板的
     名字本来就是漏洞 ID，判了也只会浪费模型配额。
+
+    判定走 content_judge.judge_many：一次问一批、批次并发，
+    几百条复检不再是一条一条串行等模型。
     """
     llm = llm or get_llm()
     metas = store.all_metas()
     scanned = removed = kept = 0
     removed_ids, failed = [], []
+    cands: list[dict] = []
     for m in metas:
         if limit and scanned >= limit:
             break
@@ -414,22 +547,32 @@ def recheck_library(limit: int = 0, llm=None) -> dict:
             else:
                 failed.append(m["id"])
             continue
+        # 复检时手上只有 meta，没有正文；name + summary + 原理已经够模型判断性质。
+        # judge_many 读 item["content"]，这里把 summary 塞进去（和单条 judge 一致）。
+        m["content"] = str(m.get("summary") or "")
+        cands.append(m)
 
-        # 复检时手上只有 meta，没有正文；name + summary + 原理已经够模型判断性质
-        verdict = content_judge.judge(llm, m, m.get("summary", ""))
-        if not verdict["is_vuln"]:
-            if store.delete_vuln(m["id"]):
-                removed += 1
-                removed_ids.append(m["id"])
-                logger.info("复检删除 %s：%s（%s）", m["id"],
-                            verdict["reason"] or "非漏洞情报", verdict["kind"])
+    verdicts = content_judge.judge_many(llm, cands, batch=8, workers=_workers()) \
+        if cands else {}
+    for m in cands:
+        vid = m["id"]
+        verdict = verdicts.get(vid)
+        if not verdict or not verdict.get("is_vuln"):
+            # 模型没回这条 = 判不了，不删（和单条 judge 失败的旧口径一致：宁可留着）
+            if verdict and not verdict.get("is_vuln"):
+                if store.delete_vuln(vid):
+                    removed += 1
+                    removed_ids.append(vid)
+                    logger.info("复检删除 %s：%s（%s）", vid,
+                                verdict.get("reason") or "非漏洞情报",
+                                verdict.get("kind"))
+                else:
+                    failed.append(vid)
             else:
-                failed.append(m["id"])
+                failed.append(vid)
             continue
-
-        if verdict["component"]:
-            store.update_meta(m["id"], {"component": verdict["component"]})
-
+        if verdict.get("component"):
+            store.update_meta(vid, {"component": verdict["component"]})
         kept += 1
     return {"scanned": scanned, "removed": removed, "removed_ids": removed_ids,
             "kept": kept, "failed": failed}

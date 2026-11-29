@@ -17,6 +17,7 @@
 """
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger("ai_bobao.content_judge")
 
@@ -51,15 +52,20 @@ _JUDGE_BATCH_KEYS = """按这个格式返回 JSON：
 输入几条就要返回几条，顺序一致。"""
 
 
-def _brief(item: dict, content: str = "") -> str:
-    """把一条内容压成模型能读的简报。正文只取前面一段，够判断性质就行。"""
-    return json.dumps({
+def _brief_obj(item: dict, content: str = "") -> dict:
+    """把一条内容压成模型能读的简报字段。正文只取前面一段，够判断性质就行。"""
+    return {
         "id": item.get("id", ""),
         "title": item.get("title") or item.get("name") or "",
         "summary": str(item.get("summary") or "")[:500],
         "content": str(content or "")[:2500],
         "refs": (item.get("refs") or [])[:5],
-    }, ensure_ascii=False)
+    }
+
+
+def _brief(item: dict, content: str = "") -> str:
+    """单条判定用的简报文本。"""
+    return json.dumps(_brief_obj(item, content), ensure_ascii=False)
 
 
 def _verdict(raw: dict) -> dict:
@@ -101,34 +107,56 @@ def judge(llm, item: dict, content: str = "") -> dict:
     return v
 
 
-def judge_many(llm, items: list[dict], batch: int = 8) -> dict[str, dict]:
+def _judge_batch(llm, group: list[dict]) -> dict[str, dict]:
+    """判一批，返回 {id: 判定}。整批失败就返回空 dict（这批待判）。"""
+    # 直接拼对象再整体序列化一次。以前每条先序列化成字符串、再把字符串数组
+    # 序列化一遍，模型收到的是 ["{\"id\": ...}", "{\"id\": ...}"] 这种双层转义，
+    # 白白多花 token，还容易让模型对不上哪条是哪条。
+    payload = json.dumps([_brief_obj(it, it.get("content", "")) for it in group],
+                         ensure_ascii=False)
+    try:
+        r = llm.chat(_JUDGE_SYS, payload + "\n\n" + _JUDGE_BATCH_KEYS)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("批量内容判定失败：%r", e)
+        return {}
+    results = r.get("results") if isinstance(r, dict) else None
+    if not isinstance(results, list):
+        logger.warning("批量判定返回里没有 results 数组")
+        return {}
+    out: dict[str, dict] = {}
+    for raw in results:
+        if not isinstance(raw, dict):
+            continue
+        vid = str(raw.get("id") or "").strip()
+        if not vid:
+            continue
+        v = _verdict(raw)
+        v["by_llm"] = True
+        out[vid] = v
+    return out
+
+
+def judge_many(llm, items: list[dict], batch: int = 8, workers: int = 1) -> dict[str, dict]:
     """批量判定，返回 {id: 判定}。
 
     一次问多条，省得一条一次往返。模型没回的条目不会出现在结果里，调用方
     要当"判不了"处理（留着别删）。
+
+    workers > 1 时各批次并发问：判定是纯网络等待（一次往返几秒），串行
+    等于把每批的延迟叠加起来。批次之间互不依赖，LLM 对象也没有可变状态，
+    并发安全。
     """
     out: dict[str, dict] = {}
     size = max(1, min(int(batch or 8), 20))
-    for i in range(0, len(items), size):
-        group = items[i:i + size]
-        payload = json.dumps([_brief(it, it.get("content", "")) for it in group],
-                             ensure_ascii=False)
-        try:
-            r = llm.chat(_JUDGE_SYS, payload + "\n\n" + _JUDGE_BATCH_KEYS)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("批量内容判定失败：%r", e)
-            continue
-        results = r.get("results") if isinstance(r, dict) else None
-        if not isinstance(results, list):
-            logger.warning("批量判定返回里没有 results 数组")
-            continue
-        for raw in results:
-            if not isinstance(raw, dict):
-                continue
-            vid = str(raw.get("id") or "")
-            if not vid:
-                continue
-            v = _verdict(raw)
-            v["by_llm"] = True
-            out[vid] = v
+    groups = [items[i:i + size] for i in range(0, len(items), size)]
+    if not groups:
+        return out
+    n = max(1, min(int(workers or 1), len(groups)))
+    if n == 1:
+        for g in groups:
+            out.update(_judge_batch(llm, g))
+        return out
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        for got in ex.map(lambda g: _judge_batch(llm, g), groups):
+            out.update(got)
     return out

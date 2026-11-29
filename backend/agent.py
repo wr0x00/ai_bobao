@@ -28,7 +28,7 @@ import source_manager
 import store
 from analyzer import gen_poc
 from config import DATA_DIR
-from llm import field_so_far, get_llm
+from llm import FieldScanner, get_llm
 
 logger = logging.getLogger("ai_bobao.agent")
 
@@ -126,20 +126,20 @@ def _t_get_vuln(args: dict) -> dict:
 
 
 def _t_update_settings(args: dict) -> dict:
-    """只放行 collect 节的四个旋钮——这是 agent 改程序的口子，白名单故意收窄。"""
+    """只放行 collect 节的五个旋钮——这是 agent 改程序的口子，白名单故意收窄。"""
     ranges = {"interval_minutes": (1, 1440), "fetch_limit": (1, 100),
-              "keep_days": (0, 3650)}
+              "keep_days": (0, 3650), "workers": (1, 16)}
     patch: dict = {}
-    for key, raw in (("interval_minutes", args.get("interval_minutes")),
-                     ("fetch_limit", args.get("fetch_limit")),
-                     ("keep_days", args.get("keep_days"))):
+    for key in ("interval_minutes", "fetch_limit", "keep_days", "workers"):
+        raw = args.get(key)
         if raw is None or raw == "":
             continue
         patch[key] = security.clamp_int(raw, *ranges[key])
     if args.get("auto_translate") is not None:
         patch["auto_translate"] = bool(args.get("auto_translate"))
     if not patch:
-        return {"ok": False, "error": "没有可更新的字段（interval_minutes / fetch_limit / keep_days / auto_translate）"}
+        return {"ok": False, "error": "没有可更新的字段（interval_minutes / fetch_limit / "
+                                     "keep_days / auto_translate / workers）"}
     old = {k: config.get("collect", k) for k in patch}
     config.update({"collect": patch})
     return {"ok": True, "changed": patch, "previous": old}
@@ -398,7 +398,9 @@ TOOLS = {
              "keep_days": {"type": "integer", "minimum": 0, "maximum": 3650,
                            "description": "旧数据保留天数，0=永不清理"},
              "auto_translate": {"type": "boolean",
-                                "description": "是否自动把漏洞中文"}}}),
+                                "description": "是否自动把漏洞中文"},
+             "workers": {"type": "integer", "minimum": 1, "maximum": 16,
+                         "description": "抓取流水线并发度，开大点抓得快"}}}),
     "trigger_collect": (_t_trigger_collect,
         "立即触发一轮抓取（模板同步 + AI 判定，后台跑几分钟，不阻塞本对话）。",
         {"type": "object", "additionalProperties": False, "properties": {}}),
@@ -492,7 +494,39 @@ TOOL_FUNCTIONS = [
     for name, (_, desc, schema) in TOOLS.items()
 ]
 
-_TOOL_PROMPT = json.dumps(TOOL_FUNCTIONS, ensure_ascii=False, indent=2)
+def _tool_signatures() -> list[str]:
+    """把工具定义压成「名称 / 用途 / 参数签名」一行式清单。
+
+    完整 JSON Schema 原样塞进 prompt 有 9123 字符，占系统提示词 89%；而这个
+    system 每轮请求都要重发一遍，agent 最多连转 6 轮，光工具定义就要白送
+    5 万多字符，首 token 延迟全花在读它上面。
+
+    抽掉的是 maxLength / minimum / maximum 这类机器约束——工具实现自己都会
+    兜底（security.clamp_int / clean_text / 枚举白名单），参数填歪了也伤不到
+    数据。语义一个没丢：名称、用途、参数名、类型、枚举、必填、参数含义都还在。
+    """
+    lines = []
+    for name, (_, desc, schema) in TOOLS.items():
+        schema = schema or {}
+        props = schema.get("properties") or {}
+        required = set(schema.get("required") or [])
+        params = []
+        for pname, pspec in props.items():
+            pspec = pspec or {}
+            typ = pspec.get("type") or "string"
+            if pspec.get("enum"):
+                typ = "|".join(str(x) for x in pspec["enum"])
+            sig = f"{pname}={typ}"
+            if pname in required:
+                sig += "(必填)"
+            if pspec.get("description"):
+                sig += f"：{pspec['description']}"
+            params.append(sig)
+        lines.append(f"- {name}：{desc}\n    参数：" + ("；".join(params) if params else "无"))
+    return lines
+
+
+_TOOL_PROMPT = "\n".join(_tool_signatures())
 
 
 _SYSTEM = f"""你是「AI 漏洞播报系统」里内嵌的 AI 助手（agent）。这个系统并发抓取 Seebug、先知、exploit-db 等社区的漏洞情报 RSS，交给 LLM 判定性质并补全成结构化情报后入库，还能生成 nuclei 模板、自动中文化。用户就在系统页面右侧的对话框里跟你说话。
@@ -504,8 +538,8 @@ _SYSTEM = f"""你是「AI 漏洞播报系统」里内嵌的 AI 助手（agent）
 2. 给用户的最终答复：
    {{"thought": "一句话思考", "final": "答复正文，可用 markdown"}}
 
-可用工具（下面是完整的 function 定义清单，name / description / parameters 齐全；
-args 必须严格按 parameters 里的字段名和类型填，不要自造字段）：
+可用工具（name / 用途 / 参数签名齐全；
+args 里的字段必须严格按下面写的字段名和类型填，不要自造字段）：
 
 {_TOOL_PROMPT}
 
@@ -739,7 +773,8 @@ def run_chat_stream(history: list, ui: str = "", opts: dict | None = None):
     for _ in range(MAX_ROUNDS):
         payload: dict = {}
         chunks: list[str] = []
-        shown = {"thought": "", "final": ""}
+        # 增量扫描：只解新到的片段，不用每来一段就把全文重扫一遍
+        scanner = FieldScanner(("thought", "final"))
         try:
             for kind, piece in llm.chat_stream_parts(conv, temperature, max_tokens,
                                                      payload_out=payload):
@@ -749,22 +784,15 @@ def run_chat_stream(history: list, ui: str = "", opts: dict | None = None):
                 if kind == "reset":
                     # 上一轮只吐了思考就断了、要重试：让前端把思考清空重来
                     yield {"type": "think", "text": "", "reset": True}
+                    chunks.clear()
+                    scanner.reset()
                     continue
                 chunks.append(piece)
-                raw_now = "".join(chunks)
+                scanner.feed(piece)
                 # 增量提取 thought / final：值变长了就把新长出来的部分吐出去
                 for field in ("thought", "final"):
-                    val = field_so_far(raw_now, field)
-                    prev = shown[field]
-                    if len(val) > len(prev) and val.startswith(prev):
-                        shown[field] = val
-                        if delta := val[len(prev):]:
-                            yield {"type": "text", "field": field, "text": delta}
-                    elif val != prev and not val.startswith(prev):
-                        # 理论上不该发生（值回缩），整段重发兜底
-                        shown[field] = val
-                        yield {"type": "text", "field": field,
-                               "text": val, "reset": True}
+                    if delta := scanner.delta(field):
+                        yield {"type": "text", "field": field, "text": delta}
         except security.SecurityError as e:
             raise ValueError(f"LLM 端点被安全网关拦下：{e}") from e
         except ValueError:
