@@ -2,10 +2,58 @@
   <div>
     <div class="head">
       <h2>设置</h2>
-      <p class="tip">配置保存在后端 <code>{{ configFile || 'config.yaml' }}</code>，保存后立即生效，不用重启。</p>
+      <p class="tip">所有配置都在这一页改，保存后写入后端 <code>{{ configFile || 'config.yaml' }}</code>，不用手动编辑任何文件。</p>
+      <p v-if="envOverrides.length" class="tip warn">
+        有 {{ envOverrides.length }} 项被环境变量盖着（{{ envOverrides.join('、') }}），
+        在这里改不生效，要改启动进程的环境变量。
+      </p>
     </div>
 
     <div v-if="error" class="error">出错了：{{ error }}</div>
+
+    <section>
+      <h3>服务监听<span class="tag">改完要重启</span></h3>
+      <label>
+        <span>监听地址</span>
+        <input v-model.trim="server.host" placeholder="127.0.0.1" />
+        <i>127.0.0.1 = 只本机能访问；0.0.0.0 = 对局域网开放</i>
+      </label>
+      <label>
+        <span>监听端口</span>
+        <input v-model.number="server.port" type="number" min="1" max="65535" />
+      </label>
+      <label>
+        <span>对外访问地址</span>
+        <input v-model.trim="server.public_host" placeholder="留空则自动探测本机局域网 IP" />
+        <i>填了就用填的（比如 192.168.1.233），页面里生成的链接会用它</i>
+      </label>
+      <label class="check">
+        <input v-model="server.allow_private" type="checkbox" />
+        <span>允许访问内网地址</span>
+      </label>
+      <label class="check">
+        <input v-model="server.tls_verify" type="checkbox" />
+        <span>出站请求校验服务器证书</span>
+      </label>
+      <label class="check">
+        <input v-model="server.docs" type="checkbox" />
+        <span>开放接口文档（/docs、/redoc）</span>
+      </label>
+      <label>
+        <span>跨域来源</span>
+        <input v-model.trim="server.cors_origins" placeholder="留空只放行本机，多个用逗号隔开" />
+        <i>只有把页面拆到别的域名下才需要填，形如 https://example.com</i>
+      </label>
+      <label>
+        <span>Host 白名单</span>
+        <input v-model.trim="server.allowed_hosts" placeholder="留空自动（回环 + 局域网 IP）" />
+        <i>反代或换域名时把要放行的 Host 头填进来，逗号隔开</i>
+      </label>
+      <div class="acts">
+        <button class="primary" :disabled="busy" @click="save">保存全部</button>
+      </div>
+      <p class="tip">监听地址、端口、接口文档、跨域和 Host 白名单在进程启动时就定好了，改完要重启服务才生效；其余项保存即生效。</p>
+    </section>
 
     <section>
       <h3>AI 接口<span class="tag">OpenAI 兼容</span></h3>
@@ -211,12 +259,36 @@
           <tr v-for="s in sources" :key="s.name">
             <td class="nm">{{ s.name }}</td>
             <td class="ur">
-              <a v-if="safeUrl(s.url)" :href="safeUrl(s.url)" target="_blank" rel="noreferrer">{{ s.url }}</a>
-              <span v-else>{{ s.url }}</span>
+              <input
+                v-if="!s.builtin && editing === s.name"
+                v-model.trim="editUrl"
+                class="url-edit"
+                placeholder="https://example.com/feed"
+              />
+              <template v-else>
+                <a v-if="safeUrl(s.url)" :href="safeUrl(s.url)" target="_blank" rel="noreferrer">{{ s.url }}</a>
+                <span v-else>{{ s.url }}</span>
+              </template>
+            </td>
+            <td class="sw" v-if="!s.builtin">
+              <label class="check">
+                <input
+                  type="checkbox"
+                  :checked="s.enabled !== false"
+                  :disabled="busy"
+                  @change="toggle(s, $event.target.checked)"
+                />
+                <span>{{ s.enabled === false ? '已停用（不抓取）' : '已启用' }}</span>
+              </label>
             </td>
             <td class="op">
               <span v-if="s.builtin" class="tag">内置</span>
-              <button v-else class="del" @click="remove(s.name)">移除</button>
+              <template v-else>
+                <button v-if="editing === s.name" class="primary sm" :disabled="busy" @click="saveUrl(s)">保存</button>
+                <button v-else class="sm" @click="startEdit(s)">改地址</button>
+                <button v-if="editing === s.name" class="sm" :disabled="busy" @click="cancelEdit">取消</button>
+                <button class="del" :disabled="busy" @click="remove(s.name)">移除</button>
+              </template>
             </td>
           </tr>
         </tbody>
@@ -231,19 +303,22 @@
 <script setup>
 // SettingsView.vue —— 设置页
 //
-// 四块内容：AI 接口、抓取、nuclei 模板库、漏洞源管理。
-// 配置存在后端的 config.yaml，保存后立刻生效，不用重启服务。
+// 六块内容：服务监听、AI 接口、抓取、版本更新、nuclei 模板库、
+// 本地复现环境、漏洞源管理。所有配置都从这一页改，不用手动编辑文件。
+// 配置存在后端的 config.yaml，保存后立刻生效（监听地址/端口等除外，见 server 节）。
 
 import { onMounted, ref } from 'vue'
-import { addSource, applyUpdate, checkUpdate, delSource, discoverSource, getSettings, listSources, purgeExpired, recheckLibrary, saveSettings, testLlm } from './api'
+import { addSource, applyUpdate, checkUpdate, delSource, discoverSource, getSettings, listSources, purgeExpired, recheckLibrary, saveSettings, testLlm, updateSource } from './api'
 import { safeUrl } from './safe'
 
 const llm = ref({ base: '', key: '', model: '', timeout: 60 })
 const collect = ref({ interval_minutes: 10, fetch_limit: 10, keep_days: 60, auto_translate: true, workers: 4 })
 const nuclei = ref({ repo: '', ref: 'main', sync_enabled: true, sync_limit: 0, remote_limit: 20, fetch_remote: true, gen_templates: true })
 const lab = ref({ root: '', docker_enabled: true, timeout: 600 })
+const server = ref({ host: '127.0.0.1', port: 8100, public_host: '', allow_private: false, tls_verify: true, docs: false, cors_origins: '', allowed_hosts: '' })
 const configFile = ref('')
 const keySet = ref(false)
+const envOverrides = ref([])
 const busy = ref(false)
 const testing = ref(false)
 const purging = ref(false)
@@ -274,6 +349,9 @@ const probeMsg = ref('')
 const cands = ref([])
 const sources = ref([])
 const srcMsg = ref('')
+// 正在改地址的源名，非空时表格里那一行换成输入框
+const editing = ref('')
+const editUrl = ref('')
 
 /** 拉已接入的漏洞源列表。内置源排在自定义源前面，这个顺序就是抓取顺序。 */
 async function loadSources() {
@@ -352,6 +430,60 @@ async function remove(name) {
   }
 }
 
+/**
+ * 启用/停用一个源。停用的源不会被抓取，配置里留得下，下次开抓还能用。
+ *
+ * @param {object} s 源对象
+ * @param {boolean} on 新的启用状态
+ */
+async function toggle(s, on) {
+  busy.value = true
+  error.value = ''
+  try {
+    const r = await updateSource(s.name, { enabled: on })
+    srcMsg.value = r.message
+    await loadSources()
+  } catch (e) {
+    error.value = e.message
+    await loadSources()   // 开关没改成，把界面拨回后端的样子
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 把某一行的地址换成输入框。 */
+function startEdit(s) {
+  editing.value = s.name
+  editUrl.value = s.url
+}
+
+/** 放弃这次地址修改。 */
+function cancelEdit() {
+  editing.value = ''
+  editUrl.value = ''
+}
+
+/** 把改好的地址写回后端。 */
+async function saveUrl(s) {
+  const url = editUrl.value.trim()
+  if (!url) {
+    error.value = '地址不能为空'
+    return
+  }
+  busy.value = true
+  error.value = ''
+  try {
+    const r = await updateSource(s.name, { url })
+    srcMsg.value = r.message
+    editing.value = ''
+    await loadSources()
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    busy.value = false
+  }
+}
+
 // 密钥不回传明文，只提示「已配置」；留空提交即保持原值
 const keyPlaceholder = ref('sk-...')
 
@@ -367,22 +499,30 @@ async function load() {
     collect.value = { ...collect.value, ...(s.collect || {}) }
     nuclei.value = { ...nuclei.value, ...(s.nuclei || {}) }
     lab.value = { ...lab.value, ...(s.lab || {}) }
+    server.value = { ...server.value, ...(s.server || {}) }
     configFile.value = s.config_file
     keySet.value = s.key_set
+    envOverrides.value = s.env_overrides || []
     keyPlaceholder.value = s.key_set ? '已配置，留空则不改动' : 'sk-...'
   } catch (e) {
     error.value = e.message
   }
 }
 
-/** 保存三块配置到后端，写完重新拉一遍，用后端的实际值刷新表单。 */
+/** 保存全部配置到后端，写完重新拉一遍，用后端的实际值刷新表单。 */
 async function save() {
   busy.value = true
   msg.value = ''
   error.value = ''
   try {
     // key 为空串时后端视为「保持原值」，所以表单里永远不塞脱敏串
-    await saveSettings({ llm: llm.value, collect: collect.value, nuclei: nuclei.value, lab: lab.value })
+    await saveSettings({
+      llm: llm.value,
+      collect: collect.value,
+      nuclei: nuclei.value,
+      lab: lab.value,
+      server: server.value,
+    })
     msg.value = '配置已写入 config.yaml'
     await load()
   } catch (e) {
@@ -499,6 +639,9 @@ onMounted(() => {
 h2 { font-size: 18px; }
 .tip { margin-top: 6px; color: #8b93a1; font-size: 12px; }
 .tip code { background: #171a21; padding: 1px 6px; border-radius: 4px; }
+/* 被环境变量盖住的项：在这一页改了也不生效，得提示出来 */
+.tip.warn { color: #fbbf24; }
+section > p.tip { margin-top: 12px; }
 
 section { background: #171a21; border: 1px solid #262b36; border-radius: 10px;
   padding: 16px 18px; margin-bottom: 16px; }
@@ -561,6 +704,10 @@ h4 { font-size: 12px; color: #8b93a1; margin: 18px 0 8px; font-weight: normal; }
 .srcs .nm { white-space: nowrap; width: 1%; }
 .srcs .ur a { color: #60a5fa; word-break: break-all; font-size: 12px; }
 .srcs .op { text-align: right; width: 1%; white-space: nowrap; }
+.srcs .sw { width: 1%; white-space: nowrap; }
+/* 改地址时表格里那一行换成输入框 */
+.srcs .url-edit { font-size: 12px; padding: 5px 8px; }
+button.sm { padding: 4px 10px; font-size: 12px; margin-right: 6px; }
 button.del { background: #3f1d1d; color: #fca5a5; border: 0; padding: 4px 12px; font-size: 12px; }
 button.del:hover { background: #5b2626; }
 </style>

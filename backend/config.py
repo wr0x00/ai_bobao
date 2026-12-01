@@ -7,6 +7,7 @@
 分支名不能以 "-" 开头（会被 git 当成命令行选项）。
 """
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -55,6 +56,18 @@ DEFAULTS: dict = {
         "docker_enabled": True,               # 允许用 docker 镜像作为复现环境
         "timeout": 600,                       # 单次拉取/启动超时（秒）
     },
+    # 服务监听与出站网关开关。以前这些只能靠环境变量，改一次要动命令行，
+    # 现在全搬到设置页。host/port 改了要重启进程才生效（见 _HEADER）。
+    "server": {
+        "host": "127.0.0.1",                  # 监听地址；0.0.0.0 = 对局域网开放
+        "port": 8100,                         # 监听端口
+        "public_host": "",                    # 对外访问地址，留空 = 自动探测局域网 IP
+        "allow_private": False,               # 允许出站访问内网地址（本机 Ollama、私有源）
+        "tls_verify": True,                   # 出站请求是否校验服务器证书
+        "docs": False,                        # 是否开放 /docs、/redoc、/openapi.json
+        "cors_origins": "",                   # 额外放行的跨域来源，逗号分隔，留空 = 只放本机
+        "allowed_hosts": "",                  # 额外放行的 Host 头，逗号分隔，留空 = 自动
+    },
 }
 
 # 环境变量 → 配置路径。部署环境临时覆盖用，日常在设置页改就行。
@@ -75,22 +88,34 @@ _ENV = {
     "AI_BAOBAO_LAB_ROOT": ("lab", "root"),
     "AI_BAOBAO_LAB_DOCKER": ("lab", "docker_enabled"),
     "AI_BAOBAO_LAB_TIMEOUT": ("lab", "timeout"),
+    # 服务监听与网关开关同样能用环境变量临时覆盖（容器/CI 场景）。
+    "AI_BAOBAO_HOST": ("server", "host"),
+    "AI_BAOBAO_PORT": ("server", "port"),
+    "AI_BAOBAO_PUBLIC_HOST": ("server", "public_host"),
+    "AI_BAOBAO_ALLOW_PRIVATE": ("server", "allow_private"),
+    "AI_BAOBAO_TLS_VERIFY": ("server", "tls_verify"),
+    "AI_BAOBAO_DOCS": ("server", "docs"),
+    "AI_BAOBAO_CORS_ORIGINS": ("server", "cors_origins"),
+    "AI_BAOBAO_ALLOWED_HOSTS": ("server", "allowed_hosts"),
 }
 
 _INT_KEYS = {("llm", "timeout"), ("collect", "interval_minutes"),
              ("collect", "fetch_limit"), ("collect", "keep_days"),
              ("collect", "workers"),
              ("nuclei", "remote_limit"), ("nuclei", "sync_limit"),
-             ("lab", "timeout")}
+             ("lab", "timeout"), ("server", "port")}
 _BOOL_KEYS = {("nuclei", "fetch_remote"), ("nuclei", "gen_templates"),
               ("nuclei", "sync_enabled"), ("collect", "auto_translate"),
-              ("lab", "docker_enabled")}
+              ("lab", "docker_enabled"),
+              ("server", "allow_private"), ("server", "tls_verify"),
+              ("server", "docs")}
 
 # 写盘时固定补在文件头的说明（safe_dump 不会输出注释）
 _HEADER = (
-    "# ai_bobao 运行配置 —— 前端「设置」页保存到这个文件，保存后立即生效，无需重启。\n"
-    "# 也可手改；优先级：默认值 < 本文件 < 环境变量（环境变量只在容器/CI 临时覆盖时用）。\n"
-    "# 注意：llm.key 是明文密钥，别提交到公开仓库。\n\n"
+    "# ai_bobao 运行配置 —— 前端「设置」页保存到这个文件，不需要手动改。\n"
+    "# 优先级：默认值 < 本文件 < 环境变量（环境变量只在容器/CI 临时覆盖时用）。\n"
+    "# 注意：llm.key 是明文密钥，别提交到公开仓库。\n"
+    "# server.host / server.port 改完要重启服务才生效，其余项保存即生效。\n\n"
 )
 
 _lock = threading.RLock()   # 可重入：update() 持锁期间还要调 load()
@@ -102,7 +127,13 @@ def _coerce(path: tuple, value):
     if path in _BOOL_KEYS:
         return str(value).strip().lower() in ("1", "true", "yes", "on")
     if path in _INT_KEYS:
-        return int(value)
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            # 环境变量写错了（比如 AI_BAOBAO_PORT=abc）不能把整个服务拖挂，
+            # 退回默认值继续跑。
+            sec, key = path
+            return DEFAULTS.get(sec, {}).get(key)
     return str(value)
 
 
@@ -121,21 +152,57 @@ def load(force: bool = False) -> dict:
     with _lock:
         if _cache is not None and not force:
             return _cache
-        cfg = {s: dict(v) for s, v in DEFAULTS.items()}   # 深拷贝两层足够，全是标量
-        if CONFIG_FILE.exists():
-            raw = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
-            if isinstance(raw, dict):
-                _deep_merge(cfg, raw)
+        cfg = _load_file()
         for env, path in _ENV.items():
-            if env in os.environ:
-                sec, key = path
-                cfg.setdefault(sec, {})[key] = _coerce(path, os.environ[env])
+            if env not in os.environ:
+                continue
+            raw = os.environ[env]
+            # 空环境变量按"没设"处理：AI_BAOBAO_LLM_KEY= 不该把文件里的密钥抹掉，
+            # AI_BAOBAO_TLS_VERIFY= 也不该被当成"显式关掉"。
+            if not str(raw).strip():
+                continue
+            sec, key = path
+            cfg.setdefault(sec, {})[key] = _coerce(path, raw)
         _cache = cfg
         return cfg
 
 
+def _load_file() -> dict:
+    """只读 config.yaml（不含环境变量覆盖）。
+
+    写盘时用它当底子：环境变量是临时的，不该被固化进文件。
+    否则 AI_BAOBAO_HOST=0.0.0.0 起一次服务，用户在设置页点保存，
+    0.0.0.0 就被写进 config.yaml 变成永久值了。
+    """
+    cfg = {s: dict(v) for s, v in DEFAULTS.items()}   # 深拷贝两层足够，全是标量
+    # sources.custom 是列表，浅拷贝会和 DEFAULTS 里的同一个列表对象共享，
+    # 后面 source_manager 原地改元素就等于改了 DEFAULTS。单独拷一份。
+    cfg["sources"]["custom"] = list(DEFAULTS["sources"]["custom"])
+    if CONFIG_FILE.exists():
+        raw = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
+        if isinstance(raw, dict):
+            _deep_merge(cfg, raw)
+    return cfg
+
+
 def get(section: str, key: str):
     return load().get(section, {}).get(key)
+
+
+def env_overrides() -> list[str]:
+    """哪些配置项正被环境变量盖着。返回 "节.键" 列表。
+
+    设置页拿它提示用户「这一项改文件没用，环境变量说了算」。
+    """
+    out = []
+    for env, path in _ENV.items():
+        if env not in os.environ:
+            continue
+        if not str(os.environ[env]).strip():
+            continue
+        sec, key = path
+        out.append(f"{sec}.{key}")
+    return out
 
 
 def _validate(section: str, key: str, value):
@@ -149,7 +216,12 @@ def _validate(section: str, key: str, value):
         if value < 0 or (value == 0 and not zero_ok):
             raise ValueError(f"{key} 不能为负数" if zero_ok else f"{key} 必须是正整数")
     elif path in _BOOL_KEYS:
-        value = bool(value)
+        # 前端发的是真布尔，但环境变量/手改文件可能是 "false"、"0"、"off" 这类字符串，
+        # 直接 bool("false") 会变成 True —— 反而把开关打开了。这里按字符串真值表转。
+        if isinstance(value, str):
+            value = value.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            value = bool(value)
     elif key in ("base", "key", "model", "repo", "ref"):
         value = str(value).strip()
     if path == ("llm", "base"):
@@ -177,6 +249,41 @@ def _validate(section: str, key: str, value):
             raise ValueError("环境目录路径过长")
         if "\x00" in value:
             raise ValueError("环境目录路径含非法字符")
+    if path == ("server", "host"):
+        # 只做形状检查，不判断地址能不能用。绑 0.0.0.0 = 对局域网开放，
+        # 这是用户自己在设置页里的明确选择。
+        value = str(value or "").strip()
+        if not value:
+            raise ValueError("监听地址不能为空")
+        if len(value) > 64 or not re.fullmatch(r"[A-Za-z0-9._:\-\[\]]+", value):
+            raise ValueError("监听地址不合法（只能是 IP 或主机名）")
+    if path == ("server", "port") and not (1 <= value <= 65535):
+        raise ValueError("端口必须在 1-65535 之间")
+    if path == ("server", "public_host"):
+        # 留空 = 自动探测局域网 IP；填了就用填的。
+        value = str(value or "").strip()
+        if len(value) > 64 or (value and not re.fullmatch(r"[A-Za-z0-9._:\-\[\]]+", value)):
+            raise ValueError("对外地址不合法（只能是 IP 或主机名）")
+    if path == ("server", "cors_origins"):
+        # 逗号分隔的来源列表。每一项要么是 "*"，要么是 http(s)://开头的完整来源。
+        value = str(value or "").strip()
+        parts = [p.strip() for p in value.split(",") if p.strip()]
+        for p in parts:
+            if p != "*" and not p.startswith(("http://", "https://")):
+                raise ValueError(f"跨域来源必须以 http:// 或 https:// 开头：{p}")
+        if len(parts) > 50:
+            raise ValueError("跨域来源太多，最多 50 条")
+        value = ",".join(parts)
+    if path == ("server", "allowed_hosts"):
+        # Host 头白名单。留空 = 自动（回环 + 局域网 IP）。
+        value = str(value or "").strip()
+        parts = [p.strip() for p in value.split(",") if p.strip()]
+        for p in parts:
+            if p != "*" and not re.fullmatch(r"[A-Za-z0-9._:\-\[\]]+", p):
+                raise ValueError(f"Host 白名单项不合法：{p}")
+        if len(parts) > 50:
+            raise ValueError("Host 白名单项太多，最多 50 条")
+        value = ",".join(parts)
     return value
 
 
@@ -203,7 +310,9 @@ def _norm_sources(items) -> list[dict]:
 def update(patch: dict) -> dict:
     """设置页提交：校验后落 config.yaml。空字符串表示"不改"，避免密钥被前端空传清掉。"""
     with _lock:
-        cfg = {s: dict(v) for s, v in load(force=True).items()}
+        # 底子用「只读文件」的那份，不带环境变量覆盖：环境变量是临时的，
+        # 存一次设置不该把它固化成永久值写进 config.yaml。
+        cfg = {s: dict(v) for s, v in _load_file().items()}
         for section, values in (patch or {}).items():
             if section not in DEFAULTS:
                 raise ValueError(f"未知配置节：{section}")

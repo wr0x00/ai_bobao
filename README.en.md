@@ -14,7 +14,9 @@ All vulnerability data comes from public channels (forums, communities, etc.).
 
 #### Preview
 
-![UI preview](image1.png)
+<div align="center">
+  <a href="preview.png"><img src="image1.png" width="820" alt="UI preview" /></a>
+</div>
 
 ## Features
 

@@ -1,7 +1,8 @@
-# ai_bobao 运行配置模板 —— 复制成 config.yaml 后再填自己的值：
-#   cp config.example.yaml config.yaml
+# ai_bobao 运行配置模板 —— 所有配置项的取值说明与默认值。
 #
-# 前端「设置」页保存到 config.yaml，保存后立即生效，无需重启。
+# 正常用法不需要碰这个文件：Web 控制台的「设置」页保存时自动生成并维护
+# backend/config.yaml，保存后立即生效（server.host / server.port 等需要重启的项页面会标注）。
+#
 # 优先级：config.py 内置默认值 < config.yaml < 环境变量。
 # 环境变量前缀 AI_BAOBAO_（见 config.py 的 _ENV），只在容器/CI 里临时覆盖时用。
 
@@ -73,3 +74,14 @@ lab:
   root: ''
   docker_enabled: true
   timeout: 600
+
+# 服务监听与出站网关开关。这些以前只能靠环境变量，现在在「设置 → 服务监听」里改。
+server:
+  host: 127.0.0.1                 # 监听地址；0.0.0.0 = 对局域网开放（改完要重启）
+  port: 8100                      # 监听端口（改完要重启）
+  public_host: ''                 # 对外访问地址，留空 = 自动探测本机局域网 IP
+  allow_private: false            # 允许出站访问内网地址（本机 Ollama、私有源）
+  tls_verify: true                # 出站请求是否校验服务器证书
+  docs: false                     # 是否开放 /docs、/redoc（改完要重启）
+  cors_origins: ''                # 额外放行的跨域来源，逗号分隔（改完要重启）
+  allowed_hosts: ''               # 额外放行的 Host 头，逗号分隔（改完要重启）

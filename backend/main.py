@@ -39,6 +39,7 @@
  GET  /api/sources            内置源 + 用户接入的源
  POST /api/sources/discover   探测社区的 feed 地址
  POST /api/sources            接入一个源
+ PATCH /api/sources/{name}    改一个源（换地址 / 切启用停用）
  DELETE /api/sources/{name}   移除一个源
  GET  /api/envs               本地复现环境列表（含资产根目录）
  GET  /api/envs/{eid}         环境详情（资产落盘位置）
@@ -406,6 +407,24 @@ class LabSettings(BaseModel):
     timeout: int | None = Field(default=None, ge=5, le=3600)
 
 
+class ServerSettings(BaseModel):
+    """服务监听与出站网关开关。
+
+    host / port 改完要重启才生效（uvicorn 启动时就绑好了），其余项保存即生效。
+    """
+
+    model_config = {"extra": "forbid"}
+
+    host: str | None = Field(default=None, max_length=64)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    public_host: str | None = Field(default=None, max_length=64)
+    allow_private: bool | None = None
+    tls_verify: bool | None = None
+    docs: bool | None = None
+    cors_origins: str | None = Field(default=None, max_length=2000)
+    allowed_hosts: str | None = Field(default=None, max_length=2000)
+
+
 class SettingsReq(BaseModel):
     """设置页整体表单。各节都可省，省掉的那节不动。"""
 
@@ -415,11 +434,12 @@ class SettingsReq(BaseModel):
     collect: CollectSettings = Field(default_factory=CollectSettings)
     nuclei: NucleiSettings = Field(default_factory=NucleiSettings)
     lab: LabSettings = Field(default_factory=LabSettings)
+    server: ServerSettings = Field(default_factory=ServerSettings)
 
     def to_patch(self) -> dict:
         """摊成 config.update 认识的 {节: {键: 值}}，只带走真正传了的字段。"""
         patch: dict = {}
-        for section in (self.llm, self.collect, self.nuclei, self.lab):
+        for section in (self.llm, self.collect, self.nuclei, self.lab, self.server):
             given = {k: v for k, v in section.model_dump().items() if v is not None}
             if given:
                 patch[section.__class__.__name__.removesuffix("Settings").lower()] = given
@@ -457,6 +477,15 @@ class SourceReq(BaseModel):
     name: str = Field(default="", max_length=MAX_SOURCE_LEN)
     url: str = Field(default="", max_length=security.MAX_URL_LEN)
     enabled: bool = True
+
+
+class SourceUpdateReq(BaseModel):
+    """改一个已接入的源。url / enabled 都不给就报「没有要改的内容」。"""
+
+    model_config = {"extra": "forbid"}
+
+    url: str | None = Field(default=None, max_length=security.MAX_URL_LEN)
+    enabled: bool | None = None
 
 
 class DiscoverReq(BaseModel):
@@ -645,7 +674,7 @@ app.add_middleware(ApiGuard)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=security.cors_origins(),   # 只放行本机前端，不再是通配符
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", security.HEADER_FLAG, security.HEADER_TOKEN],
     allow_credentials=False,                 # 令牌走自定义头，不靠 Cookie，不需要凭证
     max_age=600,
@@ -932,14 +961,19 @@ def _public_settings() -> dict:
 
     只回白名单里的几节，sources 不回（那是另一个接口的事），config_file 只给文件名。
     少回一个字段就少一条信息泄露路径，接口清单本身没必要对外。
+
+    env_overrides 列出正被环境变量盖住的项：这些项在设置页改文件没用，
+    得改环境变量（或者把环境变量去掉）。
     """
     cfg = config.load(force=True)          # 外部手改过 yaml 也能读到
     return {"llm": {**cfg["llm"], "key": _mask(cfg["llm"].get("key", ""))},
             "collect": cfg["collect"],
             "nuclei": cfg["nuclei"],
             "lab": cfg["lab"],
+            "server": cfg["server"],
             "config_file": config.CONFIG_FILE.name,
-            "key_set": bool(cfg["llm"].get("key"))}
+            "key_set": bool(cfg["llm"].get("key")),
+            "env_overrides": config.env_overrides()}
 
 
 @app.get("/api/settings")
@@ -1012,6 +1046,19 @@ def api_add_source(req: SourceReq):
     """
     try:
         return source_manager.add_source(req.name, req.url, req.enabled)
+    except source_manager.SourceError as e:
+        raise HTTPException(e.status, e.message) from e
+
+
+@app.patch("/api/sources/{name}")
+def api_update_source(name: str = Path(max_length=MAX_SOURCE_LEN),
+                      req: SourceUpdateReq = SourceUpdateReq()):
+    """改一个已接入的源：换地址、或者只切启用/停用。
+
+    设置页的开关和「编辑地址」都走这里，不用删了再重加。
+    """
+    try:
+        return source_manager.update_source(name, req.url, req.enabled)
     except source_manager.SourceError as e:
         raise HTTPException(e.status, e.message) from e
 
@@ -1511,8 +1558,9 @@ if __name__ == "__main__":
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s | %(message)s",
     )
+    # 监听地址和端口从设置页读（server.host / server.port），改了要重启才生效。
     # 默认只绑 127.0.0.1。这个服务没有鉴权体系，暴露到局域网等于把配置和密钥敞开。
-    # 真要给别人访问，显式设 AI_BAOBAO_HOST=0.0.0.0（这时 Host 白名单会自动
+    # 真要给别人访问，在设置页把监听地址填 0.0.0.0（这时 Host 白名单会自动
     # 放行本机的局域网 IP，否则浏览器会被 TrustedHostMiddleware 挡成 400）。
     # 8000 在 Windows 保留端口段内，避开。
     host = security.bind_host()

@@ -19,7 +19,7 @@
    重活儿接口按 IP 限量，写接口要带令牌。
 
 默认口径是"宁可挡住也别放行"。本机跑 Ollama 之类的内网服务确实需要访问内网地址，
-这种情况用环境变量 AI_BAOBAO_ALLOW_PRIVATE=1 单独开口子，默认是关的。
+这种情况在设置页「服务监听」里把「允许访问内网地址」打开（默认是关的）。
 """
 from __future__ import annotations
 
@@ -63,36 +63,51 @@ class SecurityError(Exception):
     """安全校验没过。用它统一表达"这一步不让过"，上层转成 4xx 返回。"""
 
 
-# ── 环境开关 ──────────────────────────────────────────────
-def _env_flag(name: str, default: bool = False) -> bool:
-    """读布尔型环境变量。写 1/true/yes/on 都算开，其他一律按默认值走。"""
-    raw = os.getenv(name, "").strip().lower()
-    if not raw:
-        return default
-    return raw in ("1", "true", "yes", "on")
+# ── 运行参数（环境变量 > config.yaml > 默认值）────────────
+def _cfg(section: str, key: str, default):
+    """读 config.yaml 里的配置项。
+
+    环境变量的优先级由 config.load() 统一处理（config._ENV 里登记的变量会
+    盖过文件里的同名项），所以这里只管从文件层取值。
+
+    这里必须延迟导入 config：config.py 顶部 import 了 security，
+    模块顶部再 import 回去就成循环依赖了。
+    """
+    try:
+        import config
+        value = config.get(section, key)
+    except Exception:
+        value = None
+    return default if value is None else value
 
 
 def allow_private_hosts() -> bool:
-    """允不允许访问内网地址。本机 Ollama 这类要开着，别的场景别开。"""
-    return _env_flag("AI_BAOBAO_ALLOW_PRIVATE", False)
+    """允不允许访问内网地址。本机 Ollama 这类要开着，别的场景别开。
+
+    在设置页「服务监听」里可以改；也可以用 AI_BAOBAO_ALLOW_PRIVATE=1 临时覆盖。
+    """
+    return bool(_cfg("server", "allow_private", False))
 
 
 def tls_verify() -> bool:
-    """要不要校验服务器证书。默认校验；实在连不上的站点再用环境变量临时放开。"""
-    return _env_flag("AI_BAOBAO_TLS_VERIFY", True)
+    """要不要校验服务器证书。默认校验；实在连不上的站点再在设置页临时放开。"""
+    return bool(_cfg("server", "tls_verify", True))
 
 
 def docs_enabled() -> bool:
     """要不要开 /docs、/redoc、/openapi.json。默认关。
 
-    接口清单对攻击者是白送的情报，要看就在本机临时设 AI_BAOBAO_DOCS=1。
+    接口清单对攻击者是白送的情报，要看就在设置页里打开（改完要重启）。
     """
-    return _env_flag("AI_BAOBAO_DOCS", False)
+    return bool(_cfg("server", "docs", False))
 
 
 def cors_origins() -> list[str]:
-    """允许跨域访问的前端地址。默认只有本机 Vite 开发服务器。"""
-    raw = os.getenv("AI_BAOBAO_CORS_ORIGINS", "")
+    """允许跨域访问的前端地址。默认只有本机 Vite 开发服务器。
+
+    设置页里填的额外来源用逗号分隔；留空 = 只放默认这几个。
+    """
+    raw = str(_cfg("server", "cors_origins", "") or "")
     if raw.strip():
         return [x.strip() for x in raw.split(",") if x.strip()]
     origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
@@ -105,16 +120,15 @@ def cors_origins() -> list[str]:
 
 # ── 监听地址与对外可达性 ─────────────────────────────────
 def bind_host() -> str:
-    """服务绑的地址。默认只绑回环，局域网访问要显式设 AI_BAOBAO_HOST=0.0.0.0。"""
-    return os.getenv("AI_BAOBAO_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    """服务绑的地址。默认只绑回环；对局域网开放就填 0.0.0.0。改完要重启。"""
+    return str(_cfg("server", "host", "127.0.0.1") or "127.0.0.1").strip() or "127.0.0.1"
 
 
 def bind_port() -> int:
-    """服务端口。默认 8100。"""
-    raw = os.getenv("AI_BAOBAO_PORT", "8100").strip() or "8100"
+    """服务端口。默认 8100。改完要重启。"""
     try:
-        port = int(raw)
-    except ValueError:
+        port = int(_cfg("server", "port", 8100))
+    except (TypeError, ValueError):
         port = 8100
     return port if 1 <= port <= 65535 else 8100
 
@@ -154,10 +168,10 @@ def local_ipv4s() -> list[str]:
 def public_host() -> str:
     """别的机器该用哪个地址访问本机。
 
-    优先用 AI_BAOBAO_PUBLIC_HOST 显式指定；没指定就自己猜局域网 IP；
+    优先用设置页里填的「对外访问地址」；没填就自己猜局域网 IP；
     没开放局域网时老老实实给回环。
     """
-    raw = os.getenv("AI_BAOBAO_PUBLIC_HOST", "").strip()
+    raw = str(_cfg("server", "public_host", "") or "").strip()
     if raw:
         return raw
     if not lan_enabled():
@@ -174,8 +188,10 @@ def allowed_hosts() -> list[str]:
 
     对局域网开放时，本机所有 IPv4 都要加进来：同事用 http://192.168.x.x:8100
     打开时 Host 头就是那个 IP，不放行会被这里直接 400 掉。
+
+    设置页里填的额外名单用逗号分隔；留空 = 自动（回环 + 局域网 IP）。
     """
-    raw = os.getenv("AI_BAOBAO_ALLOWED_HOSTS", "")
+    raw = str(_cfg("server", "allowed_hosts", "") or "")
     if raw.strip():
         return [x.strip() for x in raw.split(",") if x.strip()]
     hosts = ["127.0.0.1", "localhost", "testserver"]
@@ -260,7 +276,7 @@ def is_http_url(value: str) -> bool:
 def check_url(url: str, allow_private: bool | None = None) -> str:
     """校验一个地址能不能安全访问。过了就返回去掉空白的原串，不过直接抛 SecurityError。
 
-    allow_private 传 None 时看环境变量 AI_BAOBAO_ALLOW_PRIVATE。
+    allow_private 传 None 时看设置页里的「允许访问内网地址」开关。
     """
     raw = (url or "").strip()
     if not raw:

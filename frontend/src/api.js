@@ -206,6 +206,14 @@ export const discoverSource = (url, llmJudge = true) =>
 
 export const addSource = (s) => post('/api/sources', s)
 
+// 改一个源：换地址 / 切启用停用。设置页源表格里的开关和「改地址」走这里。
+export const updateSource = (name, patch) =>
+    req(`/api/sources/${encodeURIComponent(name)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch || {}),
+    })
+
 export const delSource = (name) =>
     req(`/api/sources/${encodeURIComponent(name)}`, { method: 'DELETE' })
 
