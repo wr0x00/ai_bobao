@@ -18,6 +18,20 @@ AI 赋能的漏洞播报系统，AI 根据公开的漏洞思路自动生成 PoC�
 #### 预览图
 ![界面预览](image1.png)
 
+# 快速开始
+```bash
+# 1. 配置 + 装依赖
+cd backend
+cp config.example.yaml config.yaml
+# 编辑 config.yaml 填入 LLM 端点与 API Key（不填则 AI 相关功能不可用）
+pip install -r requirements.txt
+
+# 2. 启动（页面 + 接口同一个进程、同一个端口）
+python main.py
+```
+
+默认监听 `http://127.0.0.1:8100`
+
 ## 主要功能
 
 - **多源聚合抓取漏洞资讯** — 并发抓取 Seebug、先知、Exploit-DB 的 RSS 与正文，单源失败不影响整体，每个请求有硬性超时。抓到的每一篇都先交给 LLM 判断性质：漏洞情报才收，赛事 WriteUp、工具教程、行业新闻一律不收。 
