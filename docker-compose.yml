@@ -1,0 +1,55 @@
+# ai_bobao 一键部署
+#
+#   docker compose up -d --build
+#   然后浏览器打开 http://127.0.0.1:8100
+#
+# 首次进来先去「设置 → AI 接口」填 OpenAI 兼容端点 / API Key，保存即生效。
+# 配置、漏洞库、复现环境、模板缓存全在 ai-bobao-data 这个卷里，删容器不丢。
+
+services:
+  ai-bobao:
+    build: .
+    image: ai-bobao:latest
+    container_name: ai-bobao
+    restart: unless-stopped
+    # 用 tini 当 1 号进程，SIGTERM 能传到 python，docker stop 不会硬等 10 秒
+    init: true
+
+    ports:
+      # 左边是宿主机端口，可以随便改；容器内固定 8100，别动右边。
+      - "${AI_BAOBAO_PUBLISH_PORT:-8100}:8100"
+
+    environment:
+      # 容器内必须监听 0.0.0.0，否则宿主机访问不到
+      AI_BAOBAO_HOST: "0.0.0.0"
+
+      # Host 头白名单。用 localhost 访问没问题，但用局域网 IP / 域名访问时
+      # 陌生 Host 会被挡成 400；这里放行全部，换来开箱即用。
+      # 有固定域名或 IP 就换成具体的，DNS 重绑定防护才完整：
+      #   AI_BAOBAO_ALLOWED_HOSTS: "ai.example.com,192.168.1.10"
+      AI_BAOBAO_ALLOWED_HOSTS: "*"
+
+      # 配置和数据放一起，跟着卷走
+      AI_BAOBAO_CONFIG_FILE: "/app/backend/data/config.yaml"
+
+      # 下面几项也可以先用环境变量塞进来，之后在设置页改成一样的效果（环境变量优先级最高）
+      # AI_BAOBAO_LLM_BASE: "https://api.openai.com"
+      # AI_BAOBAO_LLM_MODEL: "gpt-4o-mini"
+      # AI_BAOBAO_LLM_KEY: "sk-xxx"
+      #
+      # 要连本机 / 内网的 LLM（Ollama、私有源）才打开，默认是关的
+      # AI_BAOBAO_ALLOW_PRIVATE: "1"
+
+    volumes:
+      - ai-bobao-data:/app/backend/data
+      #
+      # 想让「复现环境」自己拉镜像 / 起容器，才需要下面这行。
+      # 等于把宿主机的 docker 控制权交给这个容器，权限很大，确认再用；
+      # 而且镜像里没装 docker CLI，要自己加，见 README 的 Docker 章节。
+      # - /var/run/docker.sock:/var/run/docker.sock
+
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  ai-bobao-data:

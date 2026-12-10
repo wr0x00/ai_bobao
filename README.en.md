@@ -12,6 +12,27 @@ All vulnerability data comes from public channels (forums, communities, etc.).
 
 ---
 
+## One-command Docker deployment
+
+Requires Docker and Docker Compose.
+
+```bash
+git clone https://github.com/wr0x00/ai_bobao.git
+cd ai_bobao
+docker compose up -d --build
+```
+
+Open http://127.0.0.1:8100 and set the LLM endpoint and API key under **Settings → AI endpoint**. Changes take effect on save — no file editing required.
+
+- **Persistence**: config, vulnerability library, reproduction environments and template cache all live in the `ai-bobao-data` volume. Removing the container loses nothing; back up that volume.
+- **Change the port**: `AI_BAOBAO_PUBLISH_PORT=9000 docker compose up -d` (the container always listens on 8100; only the host mapping changes).
+- **LAN access**: any Host header is accepted by default. With a fixed domain/IP, tighten it to `AI_BAOBAO_ALLOWED_HOSTS: "ai.example.com,192.168.1.10"` so DNS-rebinding protection stays complete.
+- **Upgrade**: `git pull && docker compose up -d --build`. There is no git repository inside the container, so the "Check for updates" button in Settings does not apply under Docker.
+- **Logs**: `docker compose logs -f`.
+- **Reproduction environments**: pulling images / starting containers needs Docker, and the image ships without the Docker CLI. To enable it, add the Docker client to the Dockerfile and mount `/var/run/docker.sock` in compose (this hands the host's Docker control to the container — high privilege, only do it deliberately).
+
+---
+
 #### Preview
 
 <div align="center">

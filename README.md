@@ -3,6 +3,7 @@
 **AI-Powered Vulnerability Intelligence Feed**
 简体中文 · [English](README.en.md)
 ![AI 漏洞播报](preview.png)
+
 <div align="center">
 <a href="https://www.yuque.com/yuqueyonghu-xqxlnv/mrs9ay/xt959v1m34bg33tl?singleDoc">项目文档|开发指南</a>
 </div>
@@ -13,6 +14,25 @@ AI 赋能的漏洞播报系统，AI 根据公开的漏洞思路自动生成 PoC�
 一切漏洞数据均源自公开渠道(论坛，社区等)，不涉及法律风险。
 
 ***
+## 快速开始
+```bash
+git clone https://github.com/wr0x00/ai_bobao.git
+cd ai_bobao
+docker compose up -d --build
+```
+或从源码部署
+```bash
+# 1. 配置 + 装依赖
+cd backend
+cp config.example.yaml config.yaml
+# 编辑 config.yaml 填入 LLM 端点与 API Key（不填则 AI 相关功能不可用）
+pip install -r requirements.txt
+
+# 2. 启动（页面 + 接口同一个进程、同一个端口）
+python main.py
+```
+
+打开 http://127.0.0.1:8100， 进「设置 → AI 接口」填 LLM 端点与 API Key。
 
 
 #### 预览图

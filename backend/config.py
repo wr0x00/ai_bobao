@@ -18,7 +18,9 @@ import security
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 VULN_DIR = DATA_DIR / "vulns"                  # 文件库：每个漏洞一个目录
-CONFIG_FILE = BASE_DIR / "config.yaml"        # 前端设置页写这个文件
+# 前端设置页写这个文件。容器部署时用 AI_BAOBAO_CONFIG_FILE 指到持久卷里，
+# 让配置和数据一起落盘；不设就是仓库里的 backend/config.yaml，和以前一样。
+CONFIG_FILE = Path(os.environ.get("AI_BAOBAO_CONFIG_FILE") or (BASE_DIR / "config.yaml"))
 STATIC_DIR = BASE_DIR / "static"              # 前端构建产物：vite build 落到这里，后端自己发
 
 DEFAULTS: dict = {
